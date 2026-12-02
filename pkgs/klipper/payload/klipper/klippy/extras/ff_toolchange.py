@@ -1488,6 +1488,10 @@ class FFToolchange:
             name = gcmd.get('TOOL', None)
             if name is not None:
                 name = name.strip()
+                # klipper-toolchanger and some UIs pass the tool object's full
+                # name ("tool T2") instead of "T2"; accept it like TOOL=T2.
+                if name[:5].lower() == 'tool ':
+                    name = name[5:].strip()
                 if name.upper().startswith('T') and name[1:].isdigit():
                     tool = int(name[1:])
                 else:
