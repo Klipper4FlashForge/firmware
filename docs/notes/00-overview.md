@@ -84,3 +84,6 @@ Files ending `-recovered` are reconstructions of the stock app's behaviour; the 
 - `70-error-codes.md` — full E-code table (behavioral spec)
 - `80-s6-migration.md` — the prefix root and s6 supervision plan
 - `85-packaging.md` — apk vs opkg, why the first answer was opkg, and the migration to apk that reversed it
+- `87-save-config-and-g28-after-power-cycle.md` — why every SAVE_CONFIG used to end in a shutdown, what
+  verify_heater's message hides when the thermistor is at fault, and the three-macro G28 that can no longer
+  crawl 10 mm per attempt with a tool on the carriage
