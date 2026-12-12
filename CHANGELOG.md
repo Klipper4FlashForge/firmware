@@ -85,6 +85,15 @@ both printer models or through every real-world workflow.
 
 ### Fixed
 
+- HelixScreen and Mainsail can read the toolchanger's configuration again:
+  Moonraker answered `403 forbidden by reserved path 'moonraker'` for
+  `printer.base.cfg`, every `ff-*.cfg`, `timelapse.cfg` and
+  `printer.chamber.cfg`
+  ([#38](https://github.com/Klipper4FlashForge/firmware/issues/38)). Restart
+  the printer after an `apk upgrade`. These files belong to the firmware and
+  are listed read-only, but Moonraker still accepts an upload, delete or rename
+  of them from a client that asks for one: put your own settings in
+  `printer.cfg`. Not yet run on a printer.
 - `PURGE` during a pause no longer lowers the head to the wipe pad, which could
   drive it into a tall print. A paused `PURGE` now purges at the chute, skips
   the wipe whatever `WIPE=` says, and says so in the console; check the nozzle

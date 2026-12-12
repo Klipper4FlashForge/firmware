@@ -664,7 +664,10 @@ def test_every_declared_dependency_is_a_package_this_feed_builds():
     for conf in RECIPES:
         recipe = conf.parent.name
         depends = _conf(recipe, "PKG_DEPENDS")
-        for dep in [d.strip().split()[0] for d in depends.split(",") if d.strip()]:
+        # A constraint (`name>=version`) is apk's to solve; the question here
+        # is only whether the name exists.
+        for dep in [re.split(r"[<>=~\s]", d.strip())[0]
+                    for d in depends.split(",") if d.strip()]:
             assert dep in provided, (
                 "recipe %s depends on '%s' and no recipe under pkgs/ produces it. "
                 "apk refuses the whole install rather than part of it, so "

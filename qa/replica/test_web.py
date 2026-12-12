@@ -21,6 +21,8 @@ same s6-rc the boot uses -- only the transition's argument differs.
 Its own module, so it gets its own container: the fixture must run before
 anything takes the s6-rc lock.
 """
+import json
+
 import pytest
 
 pytestmark = pytest.mark.replica
@@ -189,6 +191,47 @@ def test_moonraker_runs_on_our_own_interpreter(web):
     line = procs[0].cmdline
     assert MODDIR + "/bin/python3" in line, line
     assert MODDIR + "/moonraker/moonraker.py" in line, line
+
+
+# ------------------------------------------------------------- config root
+
+CONFIG_DIR = "/usr/data/anvil-data/config"
+
+
+def _package_configs(box):
+    """Every name in the config root that is a link to a file a package owns."""
+    names = box.sh(
+        "for f in %s/*.cfg; do [ -L \"$f\" ] || continue; "
+        "case \"$(readlink \"$f\")\" in %s/*) basename \"$f\";; esac; done"
+        % (CONFIG_DIR, MODDIR)).out.split()
+    for expected in ("printer.base.cfg", "printer.chamber.cfg", "timelapse.cfg"):
+        assert expected in names, "%s is not a package link: %s" % (expected, names)
+    assert any(n.startswith("ff-") for n in names), names
+    return names
+
+
+def test_package_configs_can_be_read_over_the_api(web):
+    """HelixScreen and Mainsail read the toolchanger's configuration through
+    Moonraker. The files are links into $MODDIR, and Moonraker judges a request
+    by where its path resolves to."""
+    refused = []
+    for name in _package_configs(web):
+        status, body = _get_error_body(web, 7125, "/server/files/config/" + name)
+        on_disk = web.file(CONFIG_DIR + "/" + name).text
+        if status != 200 or body.rstrip() != on_disk.rstrip():
+            refused.append("%s: %d %s" % (name, status, body[:200]))
+    assert not refused, "\n".join(refused)
+
+
+def test_package_configs_are_listed_read_only(web):
+    """`r` is what tells a client's editor not to offer to save: an update owns
+    these files. printer.cfg is the owner's and stays writable."""
+    listing = json.loads(_moonraker_get(web, "/server/files/list?root=config"))
+    permissions = {f["path"]: f["permissions"] for f in listing["result"]}
+    wrong = {n: permissions.get(n) for n in _package_configs(web)
+             if permissions.get(n) != "r"}
+    assert not wrong, wrong
+    assert permissions.get("printer.cfg") == "rw", permissions.get("printer.cfg")
 
 
 # -------------------------------------------------------------- timelapse

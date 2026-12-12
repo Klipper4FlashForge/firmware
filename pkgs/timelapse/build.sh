@@ -30,7 +30,7 @@ _src="$PKG_WORK/src/moonraker-timelapse-$TIMELAPSE_VERSION"
 # with import_module(".components.<name>", "moonraker") and looks nowhere else.
 # Two packages, different files, one directory -- apk is content, and
 # anvil-moonraker's Depends orders the install.
-pkg_stage "$_src/component/timelapse.py" "moonraker/components/timelapse.py"
+pkg_stage "$_src/component/timelapse.py" "moonraker/moonraker/components/timelapse.py"
 
 # $MODDIR/config is a staging directory: anvil-link-prog.sh symlinks every
 # .cfg in it into /usr/data/anvil-data/config, the mod's own config directory,
@@ -38,5 +38,5 @@ pkg_stage "$_src/component/timelapse.py" "moonraker/components/timelapse.py"
 # than a copy, so an `apk upgrade` of this package changes what Klipper reads.
 pkg_stage "$_src/klipper_macro/timelapse.cfg" "config/timelapse.cfg"
 
-pkg_ship "moonraker/components/timelapse.py" "config/timelapse.cfg"
+pkg_ship "moonraker/moonraker/components/timelapse.py" "config/timelapse.cfg"
 pkg_end

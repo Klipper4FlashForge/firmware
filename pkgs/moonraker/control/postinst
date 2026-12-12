@@ -1,0 +1,21 @@
+#!/bin/sh
+# Leave $MODDIR/moonraker holding the package and nothing beside it.
+#
+# Moonraker compiles bytecode next to its sources at run time, and apk removes
+# only the files it installed. Sources that move inside this package therefore
+# leave __pycache__ directories, and the directories holding them, at the paths
+# they moved from. Only those two things are removed here: a file anybody else
+# put there stays, and so does its directory.
+set -e
+
+root=/usr/data/anvil/moonraker
+[ -d "$root/moonraker" ] || exit 0
+
+find "$root" -type d -name __pycache__ ! -path "$root/moonraker/*" \
+    -prune -exec rm -rf {} +
+# Deepest first, so a parent is already empty when its turn comes. rmdir
+# refuses anything that is not.
+find "$root" -depth -type d ! -path "$root" ! -path "$root/moonraker" \
+    ! -path "$root/moonraker/*" -exec rmdir {} \; 2>/dev/null || true
+
+exit 0
