@@ -90,16 +90,12 @@ git tag v20261212
 git push origin v20261212
 ```
 
-The tag is `v<YYYYMMDD>`, the release date. Each release is named for a
-Ukrainian city under occupation: put the name in
-`pkgs/anvil-core/payload/etc/release-city`, which reaches the printer as
-`/usr/data/anvil/etc/release-city`. Write `docs/releases/<tag>.md` before you tag -- a short paragraph
-on that city -- and the workflow appends it to the release notes; without one
-it publishes a bare line saying releases are named this way, and warns in the
-job log. The package filename carries the same date: FlashForge's installer
-reads the version field as a number and compares it against what is on the
-machine. A `workflow_dispatch` run has no tag; it builds and uploads the
-packages as a workflow artefact and publishes nothing.
+The tag is `v<YYYYMMDD>`, the release date. `docs/releases/<tag>.md`, when it
+exists at the tagged commit, is appended to the release notes; without it the
+workflow warns in the job log. The package filename carries the same date:
+FlashForge's installer reads the version field as a number and compares it
+against what is on the machine. A `workflow_dispatch` run has no tag; it builds
+and uploads the packages as a workflow artefact and publishes nothing.
 
 Nothing about the release job is privileged. The stock FlashForge packages and
 the factory image it tests against are large but public (`ghzserg/FF`), pinned

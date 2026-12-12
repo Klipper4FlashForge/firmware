@@ -15,9 +15,8 @@ name: release
 # different firmware than they were written for.
 #
 # TAGS. `v<YYYYMMDD>`, e.g. v20261212: the release date, with a trailing letter
-# for a later release of the same line. Each release is named for a Ukrainian
-# city under occupation; pkgs/anvil-core/payload/etc/release-city carries the
-# name onto the printer and docs/releases/<tag>.md tells its story.
+# for a later release of the same line. docs/releases/<tag>.md, when present,
+# is the hand-written half of the release notes.
 
 on:
   push:
@@ -246,11 +245,10 @@ jobs:
 
       - name: Assemble the release notes
         if: startsWith(github.ref, 'refs/tags/')
-        # The fixed half is the same every time; the half that names the city
-        # is not. docs/releases/<tag>.md carries it, and is appended when it
-        # exists -- so the story of the city the release is named for lives in
-        # the repo at the tagged commit, not only in a hand-edited release
-        # page that nothing reproduces.
+        # The fixed half is the same every time; docs/releases/<tag>.md carries
+        # the half written for this release and is appended when it exists, so
+        # it lives in the repo at the tagged commit rather than only in a
+        # hand-edited release page that nothing reproduces.
         run: |
           set -euo pipefail
           cat > RELEASE_NOTES.md <<'NOTES'
@@ -275,13 +273,11 @@ jobs:
           ---
 
           NOTES
-          CITY="docs/releases/${GITHUB_REF_NAME}.md"
-          if [ -f "$CITY" ]; then
-            cat "$CITY" >> RELEASE_NOTES.md
+          NOTE="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ -f "$NOTE" ]; then
+            cat "$NOTE" >> RELEASE_NOTES.md
           else
-            echo "::warning::no $CITY -- publishing the generic line instead"
-            echo "Releases are named for a Ukrainian city under occupation." \
-                 >> RELEASE_NOTES.md
+            echo "::warning::no $NOTE -- publishing the fixed half alone"
           fi
           cat RELEASE_NOTES.md
 

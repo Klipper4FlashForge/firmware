@@ -7,8 +7,10 @@ whatever was current when it was built.
 | Component | Pinned at |
 |---|---|
 | Stock FlashForge base | `1.9.7-1.2.9-20260810`, fetched from [ghzserg/FF](https://github.com/ghzserg/FF) at build time |
-| [Klipper](https://github.com/Klipper4FlashForge/klipper/tree/creator5) | [`b722a4c8`](https://github.com/Klipper4FlashForge/klipper/commit/b722a4c8b1aedfb939a7688a9b30e7864fddd505) on branch `creator5`, with the `ff_*` toolchanger extras |
-| [Mainsail](https://github.com/mainsail-crew/mainsail) | [`v2.18.2`](https://github.com/mainsail-crew/mainsail/releases/tag/v2.18.2) |
+| [Klipper](https://github.com/Klipper4FlashForge/klipper/tree/creator5) | [`33c8184a`](https://github.com/Klipper4FlashForge/klipper/commit/33c8184a229134f1d40c067d61d22b451854731e) on branch `creator5`, with the `ff_*` toolchanger extras |
+| [AFC](https://github.com/AFCProject/AFC-Klipper-Add-On) | [`8ba0f7bf`](https://github.com/AFCProject/AFC-Klipper-Add-On/commit/8ba0f7bf667d79079c6c5490d4fd05342e74b1a8) |
+| [Mainsail](https://github.com/mainsail-crew/mainsail) | [`v2.19.0`](https://github.com/mainsail-crew/mainsail/releases/tag/v2.19.0) |
+| [Fluidd](https://github.com/fluidd-core/fluidd) | [`v1.37.5`](https://github.com/fluidd-core/fluidd/releases/tag/v1.37.5) |
 | [Moonraker](https://github.com/Arksine/moonraker) | [`v0.11.0`](https://github.com/Arksine/moonraker/releases/tag/v0.11.0) |
 | [HelixScreen](https://github.com/Klipper4FlashForge/helixscreen) | [`v1.2.0-beta.1-creator5`](https://github.com/Klipper4FlashForge/helixscreen/releases/tag/v1.2.0-beta.1-creator5) |
 

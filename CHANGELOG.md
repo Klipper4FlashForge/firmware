@@ -10,8 +10,6 @@ both printer models or through every real-world workflow.
 
 ### Added
 
-- The printer records which city its release is named for, in
-  `/usr/data/anvil/etc/release-city`. Release tags are now the date alone.
 - Bed-mesh probing lifts 2 mm above the previous trigger instead of back to one
   fixed height before every point, which shortens `BED_MESH_CALIBRATE`
   noticeably. The first move still goes to Z 5, and a calculated height under
@@ -29,8 +27,8 @@ both printer models or through every real-world workflow.
 - `printer.ff_print` reports the active plate's prime tower: position, size,
   brim, rotation and measured outline.
 - AFC (the AFC-Klipper-Add-On) runs over the toolchanger, one lane per head.
-  `SET_MAP` prints any slicer tool number on any head and is remembered across
-  restarts; `SET_RUNOUT` names a backup head that takes over when a spool runs
+  `SET_MAP` prints any slicer tool number on any head, survives a restart and is
+  reset when a print ends; `SET_RUNOUT` names a backup head that takes over when a spool runs
   out mid-print; `SET_SPOOL_ID` gives each head its own Spoolman spool, made
   active whenever that head is picked up. Mainsail's AFC panel and
   HelixScreen's AFC backend drive all three. Installs and loads in the
@@ -90,6 +88,11 @@ both printer models or through every real-world workflow.
   (see `z_hop` and `dock_retract` above). Nothing sends them with AFC present;
   `SELECT_TOOL T=<n>` on the mounted head replaces `INITIALIZE_TOOLCHANGER`
   as the recovery after an aborted change.
+- The `[ff_toolchange]` options `slow_feed`, `release_slow_feed`,
+  `grab_pullback`, `grab_retreat_feed`, `release_retreat_feed`, `x_approach`,
+  `restore_feed` and `runout_switch_prefix`, with the retuned dock movement. **A
+  `printer.cfg` that sets one of them stops Klipper from starting**; delete the
+  line.
 
 ### Fixed
 

@@ -37,8 +37,17 @@ clean and the heating all follow the new numbers, so it is the third head
 that gets cleaned and used for T0. This also lets several file tools use one
 head: run `SET_MAP LANE=e2 MAP=T1` as well and both T0 and T1 select `e2`.
 
-The mapping is remembered across restarts. To put every head back on its own
-number:
+The mapping survives a restart, but it lasts for one print: when a print ends,
+finished or cancelled, every head goes back on its own number. Set it before
+each print that needs it, or keep it for good by adding this at the end of
+`printer.cfg`:
+
+```ini
+[gcode_macro END_PRINT]
+variable_reset_tool_map: 0
+```
+
+To put every head back on its own number yourself:
 
 ```gcode
 AFC_RESET_MAPPING RUNOUT=no

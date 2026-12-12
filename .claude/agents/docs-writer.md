@@ -93,13 +93,11 @@ that does not exist is worse than no doc. So:
 
 ## Release notes
 
-`docs/releases/` follows a fixed shape: the dedication paragraph naming the
-Ukrainian city the release is named for, the linked video line, `---`, then
-the notes. Keep that structure exactly; never rewrite or trim a dedication.
-The notes themselves tell an owner what changed for them and whether they need
-to act — what broke, what is fixed, whether installing over an earlier build
-is safe, and whether anything must be reconfigured. Version numbers of vendored
-components belong there only when the reader's behaviour changes.
+A release note is `docs/releases/v<date>.md`. It tells an owner what changed
+for them and whether they need to act — what broke, what is fixed, whether
+installing over an earlier build is safe, and whether anything must be
+reconfigured. Version numbers of vendored components belong there only when
+the reader's behaviour changes.
 
 ## Before you finish
 
