@@ -568,7 +568,8 @@ class Creator5Sim:
         self.toolhead.wait_moves()
         self.begin = self.time()
         self.phase = 'toolchange / return'
-        self.printer.lookup_object('print_stats').state = 'printing'
+        # STATE=paused is a job stopped without PAUSE, as M25 leaves it.
+        self.printer.lookup_object('print_stats').state = gcmd.get('STATE', 'printing')
         self.event('begin')
 
     def cmd_CHECK(self, gcmd):

@@ -85,6 +85,12 @@ both printer models or through every real-world workflow.
 
 ### Fixed
 
+- `PURGE` during a pause no longer lowers the head to the wipe pad, which could
+  drive it into a tall print. A paused `PURGE` now purges at the chute, skips
+  the wipe whatever `WIPE=` says, and says so in the console; check the nozzle
+  for a purge string before `RESUME`. `LOAD_FILAMENT`, `UNLOAD_FILAMENT` and
+  `PURGE` also refuse a paused printer that is not homed instead of homing it
+  with the print on the bed. Not yet run on a printer.
 - The filament counter no longer jumps by hundreds of metres, turns negative
   or resets the print time at a tool change
   ([#46](https://github.com/Klipper4FlashForge/firmware/issues/46)). Not yet

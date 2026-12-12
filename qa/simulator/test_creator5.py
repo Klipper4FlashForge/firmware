@@ -717,7 +717,7 @@ def test_async_unlock_partial_scheduling_failure_finishes_docking_but_never_with
 # travel only at machine X <= x_safe, and no lowering of Z while travelling.
 @pytest.mark.parametrize('scenario', [
     'resume-after-load', 'resume-from-chute', 'resume-outside',
-    'resume-offset', 'resume-after-purge'])
+    'resume-offset', 'resume-after-purge', 'resume-from-below'])
 def test_resume_after_pause_reaches_the_print_clear_of_the_docks(scenario):
     trace = run('resume', scenario=scenario)
     assert trace['dock_warnings'] == []
@@ -745,6 +745,41 @@ def test_cancel_from_the_chute_docks_the_head_without_crossing():
     assert trace['dock_warnings'] == []
     assert trace['summary']['errors'] == []
     assert trace['summary']['mounted'] is None
+
+
+def moves_from(trace, point):
+    """The planned moves from the first one that ends at `point`."""
+    moves = trace['motion_commands']
+    first = next(i for i, c in enumerate(moves)
+                 if c['end'][:3] == pytest.approx(point))
+    return moves[first:]
+
+
+# PAUSE lifts the head 10 mm over the print; nothing in the pause may undo it.
+# A job stopped by M25 has no such lift and stays at its own height.
+@pytest.mark.parametrize('scenario, held', [
+    ('purge-in-pause', [192, 97, 40]),
+    ('clean-in-pause', [192, 97, 40]),
+    ('purge-in-sd-pause', [192, 97, 30])])
+def test_purging_in_a_pause_never_lowers_the_head(scenario, held):
+    trace = run('purge', scenario=scenario)
+    assert trace['summary']['errors'] == []
+    assert trace['dock_warnings'] == []
+    moves = moves_from(trace, held)
+    assert min(c['end'][2] for c in moves) == pytest.approx(held[2])
+    # The purge itself ran at the chute, and left the head clear of the docks.
+    assert any(c['end'][:2] == pytest.approx([275, 254]) for c in moves)
+    assert moves[-1]['end'][0] <= 250 + 1e-6
+
+
+@pytest.mark.parametrize('scenario', [
+    'purge-in-pause-unhomed', 'load-in-pause-unhomed'])
+def test_filament_macros_do_not_home_a_paused_print(scenario):
+    trace = run('unhomed', scenario=scenario)
+    assert trace['verified']
+    assert any('not homed' in e for e in trace['summary']['errors'])
+    # PAUSE's lift is the last move: no homing, no travel.
+    assert trace['motion_commands'][-1]['end'][:3] == pytest.approx([192, 97, 40])
 
 
 def test_resume_with_the_motors_off_moves_nothing():

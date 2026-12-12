@@ -288,8 +288,15 @@ PAUSE_SCENES = {
     'resume-outside': ('Resume to a point beyond x_safe', resumed(x=280, during=AT_CHUTE)),
     'resume-offset': ('Resume with T3 at machine X250.2',
                       resumed(tool=3, x=249.9, during=AT_CHUTE)),
-    'resume-after-purge': ('Resume from the wipe spot, below the print',
-                           resumed(z=30, during='PURGE\nG1 X266.5')),
+    'resume-after-purge': ('Resume after a purge in pause',
+                           resumed(z=30, during='PURGE')),
+    'resume-from-below': ('Resume from the chute, below the print',
+                          resumed(z=30, during=AT_CHUTE + '\nG1 Z10 F600')),
+    'purge-in-pause': ('Purge in pause stays above the print',
+                       paused(z=30, during='', then='PURGE\nM400\nSIM_CHECK TOOL=0 Z=40')),
+    'clean-in-pause': ('Nozzle clean in pause stays above the print',
+                       paused(z=30, during='',
+                              then='_FF_NOZZLE_CLEAN TOOLS=0 TEMP=220\nM400\nSIM_CHECK TOOL=0 Z=40')),
     'jog-after-load': ('Straight jog after a load in pause',
                        paused(then='G1 X192 Y97 F6000\nM400\nSIM_CHECK TOOL=0 X=192 Y=97')),
     'jog-after-offset-load': ('Straight T3 jog after a load in pause',
@@ -312,6 +319,30 @@ SIM_REPORT
 for name, (label, gcode) in PAUSE_SCENES.items():
     SCENARIOS[name] = {'label': label, 'gcode': gcode, 'settings': {},
                        'print_macros': True}
+# A job stopped by M25: print_stats says paused and pause_resume does not.
+SCENARIOS['purge-in-sd-pause'] = {
+    'label': 'Purge while the SD job is stopped', 'settings': {}, 'print_macros': True,
+    'gcode': """PREP
+SET_KINEMATIC_POSITION X=150 Y=150 Z=10
+T0
+G90
+G1 X192 Y97 Z30 F12000
+M400
+SIM_BEGIN STATE=paused
+SIM_GUARD ENABLE=1
+PURGE RELEASE=0 HEAT_OFF=0
+M400
+SIM_CHECK TOOL=0 Z=30
+SIM_REPORT
+""",
+}
+# Motors off in a pause: homing would drive Z into the print.
+for name, command in [('purge', 'PURGE'), ('load', 'LOAD_FILAMENT')]:
+    SCENARIOS[f'{name}-in-pause-unhomed'] = {
+        'label': f'{command} in pause with the motors off', 'settings': {},
+        'print_macros': True, 'expected_error': 'not homed',
+        'gcode': paused(z=30, during='M84', then=command, guard=False),
+    }
 SCENARIOS['resume-unhomed'] = {
     'label': 'Resume with the motors off', 'settings': {}, 'print_macros': True,
     'gcode': resumed(during=AT_CHUTE + '\nM84', guard=False),

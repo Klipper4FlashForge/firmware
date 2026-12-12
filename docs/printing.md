@@ -121,6 +121,10 @@ PURGE TOOL=1 PURGE_TEMP=220 LENGTH=50  ; app's clearNozzlePrint purge + cold wip
 * While a print is **paused** the macros only act on the mounted tool, use
   the app's in-print lengths (100 mm then −5), and leave tool and heater for
   `RESUME`. While **printing** they refuse.
+* A paused `PURGE` skips the wipe, because the wipe lowers the head into a
+  print on the bed: it purges at the chute and the head stays at its height, so
+  check the nozzle for a string before `RESUME`. A paused printer that is not
+  homed is refused rather than homed.
 * The stock app has **no retract-unload** — its "unload" is the same forward
   push and the on-screen guide tells you to cut and pull. `UNLOAD_FILAMENT`
   is therefore designed, not ported; `unload_length` (80 mm) in

@@ -47,7 +47,8 @@ class Database(BaseHTTPRequestHandler):
 PRINT_MACROS = {
     'ff-filament.cfg': ['_FF_FILAMENT', '_FF_FILAMENT_PREP', '_FF_FILAMENT_FINISH',
                         'LOAD_FILAMENT', 'UNLOAD_FILAMENT', '_FF_NOZZLE_WIPE', 'PURGE'],
-    'ff-print-macros.cfg': ['PAUSE', 'RESUME', 'CANCEL_PRINT', 'END_PRINT', '_FF_JOB'],
+    'ff-print-macros.cfg': ['PAUSE', 'RESUME', 'CANCEL_PRINT', 'END_PRINT', '_FF_JOB',
+                            '_FF_NOZZLE_CLEAN'],
 }
 
 
