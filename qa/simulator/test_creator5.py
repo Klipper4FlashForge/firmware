@@ -782,6 +782,78 @@ def test_filament_macros_do_not_home_a_paused_print(scenario):
     assert trace['motion_commands'][-1]['end'][:3] == pytest.approx([192, 97, 40])
 
 
+# The wipe spot, and clean_wipe_z in machine Z under idle()'s 3.2 mm tool gap.
+WIPE_SPOT = [266.5, 13.8]
+WIPE_Z = 1.0 + 3.2
+
+
+def wipe_touches(moves):
+    return [c for c in moves if c['end'][:2] == pytest.approx(WIPE_SPOT)
+            and c['end'][2] == pytest.approx(WIPE_Z)]
+
+
+def travel_heights(moves):
+    """Machine Z at both ends of every move that changes X or Y."""
+    return [z for c in moves if c['start'][:2] != pytest.approx(c['end'][:2])
+            for z in (c['start'][2], c['end'][2])]
+
+
+def test_idle_purge_without_wipe_never_lowers_the_head():
+    trace = run('purge', scenario='purge-no-wipe-after-print')
+    assert trace['summary']['errors'] == []
+    assert trace['dock_warnings'] == []
+    moves = moves_from(trace, [192, 97, 150])
+    assert min(c['end'][2] for c in moves) >= 150 - 1e-6
+    assert any(c['end'][:2] == pytest.approx([275, 254]) for c in moves)
+    assert not any(c['end'][:2] == pytest.approx(WIPE_SPOT) for c in moves)
+
+
+# The wipe goes down at the pad only, and lifts back to the height the head
+# started at before it travels anywhere else, docking included.
+@pytest.mark.parametrize('scenario, start', [
+    ('wipe-after-print', 150), ('wipe-after-print-mounted', 153.2)])
+def test_wipe_from_a_high_head_travels_no_lower_than_it_started(scenario, start):
+    trace = run('wipe', scenario=scenario)
+    assert trace['summary']['errors'] == []
+    assert trace['dock_warnings'] == []
+    moves = moves_from(trace, [192, 97, start])
+    assert wipe_touches(moves)
+    assert min(travel_heights(moves[1:])) == pytest.approx(start)
+    low = [c for c in moves if c['end'][2] < start - 1e-6]
+    assert all(c['end'][:2] == pytest.approx(WIPE_SPOT) for c in low)
+
+
+@pytest.mark.parametrize('scenario', ['wipe-empty-bed', 'clean-before-print'])
+def test_low_head_on_a_clear_bed_is_wiped(scenario):
+    trace = run('wipe', scenario=scenario)
+    assert trace['summary']['errors'] == []
+    assert trace['dock_warnings'] == []
+    moves = moves_from(trace, [192, 97, 10])
+    assert wipe_touches(moves)
+    # Z10 in the tool's frame after the wipe.
+    assert max(travel_heights(moves[1:])) == pytest.approx(13.2)
+
+
+# The filament is fed by a head on the carriage, also when homing has just
+# docked the one that was there.
+@pytest.mark.parametrize('scenario', [
+    f'{name}-idle-unhomed{suffix}' for name in ('purge', 'load', 'unload')
+    for suffix in ('', '-mounted')])
+def test_filament_macros_home_an_idle_printer_and_hold_the_head(scenario):
+    trace = run('unhomed', scenario=scenario)
+    assert trace['summary']['errors'] == []
+    assert trace['dock_warnings'] == []
+    chute = [c for c in trace['motion_commands']
+             if c['end'][:2] == pytest.approx([275, 254])]
+    assert chute
+    # The last lock action before reaching the chute left a head locked on.
+    locks = [e['action'] for e in trace['events']
+             if e['kind'] == 'lock' and e['action'] in ('GRAB', 'RELEASE')]
+    mounted = scenario.endswith('-mounted')
+    assert locks == (['GRAB', 'RELEASE', 'GRAB'] if mounted else ['GRAB', 'RELEASE'])
+    assert trace['summary']['mounted'] == (0 if mounted else None)
+
+
 def test_resume_with_the_motors_off_moves_nothing():
     trace = run('unhomed', scenario='resume-unhomed')
     assert trace['verified']

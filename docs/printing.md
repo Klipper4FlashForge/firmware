@@ -115,9 +115,17 @@ PURGE TOOL=1 PURGE_TEMP=220 LENGTH=50  ; app's clearNozzlePrint purge + cold wip
 * `PURGE` ends the way the app's pre-print clean does: the nozzle rests on
   the front-right wipe spot (266.5, 13.8) 1 mm above the eddy trigger height
   while the hotend cools by 100 °C, then lifts — the purge string freezes
-  and tears off instead of riding back to the dock. `WIPE=0` skips it.
+  and tears off instead of riding back to the dock. `WIPE=0` skips it. The
+  lift is to Z10, or back to the height the head started at if that was higher.
+  The descent to the wipe spot can still hit a part that reaches into the
+  front-right corner of the bed.
   `LOAD_FILAMENT` has no wipe, as in the app (its guide tells you to pull
   the string off).
+* **Clear the bed before `PURGE`, `LOAD_FILAMENT` or `UNLOAD_FILAMENT`** if the
+  printer has been homed again since the print, or is not homed. The printer
+  cannot tell whether a part is there. After `G28` the head is low and travels
+  across the bed at that height, and an unhomed printer is homed by these
+  macros, which moves Z at the middle of the bed.
 * While a print is **paused** the macros only act on the mounted tool, use
   the app's in-print lengths (100 mm then −5), and leave tool and heater for
   `RESUME`. While **printing** they refuse.

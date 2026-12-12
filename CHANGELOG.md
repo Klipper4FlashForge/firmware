@@ -94,6 +94,17 @@ both printer models or through every real-world workflow.
   are listed read-only, but Moonraker still accepts an upload, delete or rename
   of them from a client that asks for one: put your own settings in
   `printer.cfg`. Not yet run on a printer.
+- `PURGE` on a homed printer, run after a print with the part still on the bed,
+  no longer docks the head across it: the nozzle wipe lifted only to Z10, and
+  now lifts back to the height the head started at before it travels or docks.
+  **This does not protect a part after a re-home.** After `G28` the head is low,
+  and `PURGE`, `LOAD_FILAMENT` and `UNLOAD_FILAMENT` still home an unhomed
+  printer, which moves Z at the middle of the bed and then travels low: clear
+  the bed first. The wipe also still lowers the head at the front-right wipe
+  spot, where a part reaching that corner can be hit. Not yet run on a printer.
+- `LOAD_FILAMENT`, `UNLOAD_FILAMENT` and `PURGE` on an unhomed printer with a
+  head on the carriage no longer carry on with the carriage empty: homing docks
+  the head, and it is now picked up again. Not yet run on a printer.
 - `PURGE` during a pause no longer lowers the head to the wipe pad, which could
   drive it into a tall print. A paused `PURGE` now purges at the chute, skips
   the wipe whatever `WIPE=` says, and says so in the console; check the nozzle

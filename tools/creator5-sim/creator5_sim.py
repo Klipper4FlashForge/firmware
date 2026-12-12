@@ -172,6 +172,10 @@ class Creator5Sim:
     def connect(self):
         self.toolhead = self.printer.lookup_object('toolhead')
         self.tc = self.printer.lookup_object('ff_toolchange')
+        # Homing is modelled, registered before the shipped G28 wrapper renames
+        # the command so that the wrapper runs on top of it.
+        self.gcode.register_command('G28', None)
+        self.gcode.register_command('G28', self.cmd_HOME)
         move = self.toolhead.move
 
         def observe_move(position, speed):
@@ -540,6 +544,21 @@ class Creator5Sim:
         elif action not in ['GRAB2', 'STOP']:
             raise gcmd.error('Unknown simulated lock action')
         self.event('lock', action=action)
+
+    def cmd_HOME(self, gcmd):
+        """Mark axes homed where safe_z_home would leave them, without motion.
+
+        Z homing ends over the bed centre at the Z hop height."""
+        self.toolhead.wait_moves()
+        axes = ''.join(a for a in 'xyz' if gcmd.get(a.upper(), None) is not None) or 'xyz'
+        position = list(self.toolhead.get_position())
+        for i, (axis, at, centre) in enumerate(zip('xyz', (0., 0., 10.), (130., 130., None))):
+            if axis in axes:
+                position[i] = at
+            if 'z' in axes and centre is not None:
+                position[i] = centre
+        self.toolhead.set_position(position, homing_axes=axes)
+        self.event('home', axes=axes)
 
     def cmd_LOAD(self, gcmd):
         self.event('filament_load', tool=gcmd.get_int('TOOL'))

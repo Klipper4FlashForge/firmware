@@ -349,6 +349,43 @@ SCENARIOS['resume-unhomed'] = {
     'expected_error': 'Must home',
 }
 
+def idle(command, z=10, mounted=False, left=-1):
+    """An idle, homed printer with the head left at Z, then `command` under guard.
+
+    TOOL_Z_ADJUST gives T0 the 3.2 mm between tool Z and machine Z that a
+    calibrated head has. With `mounted`, Z is in T0's frame."""
+    return {'label': f'{command.splitlines()[-1]} from Z{z}', 'settings': {},
+             'print_macros': True, 'gcode': f"""PREP
+SET_KINEMATIC_POSITION X=150 Y=150 Z=10
+TOOL_Z_ADJUST TOOL=0 VALUE=3.2
+{'T0' if mounted else ''}
+G90
+G1 X192 Y97 Z{z} F12000
+M400
+SIM_BEGIN STATE=complete
+SIM_GUARD ENABLE=1
+{command}
+M400
+SIM_CHECK TOOL={left}
+SIM_REPORT
+"""}
+
+
+SCENARIOS.update({
+    'purge-no-wipe-after-print': idle('PURGE TOOL=0 WIPE=0', z=150),
+    'wipe-after-print': idle('PURGE TOOL=0', z=150),
+    'wipe-after-print-mounted': idle('PURGE RELEASE=0', z=150,
+                                     mounted=True, left=0),
+    'wipe-empty-bed': idle('PURGE TOOL=0'),
+    'clean-before-print': idle('_FF_NOZZLE_CLEAN TOOLS=0 TEMP=220'),
+})
+# Motors off while idle: the macro homes, and G28 docks a mounted head.
+for name, command in [('purge', 'PURGE'), ('load', 'LOAD_FILAMENT'),
+                      ('unload', 'UNLOAD_FILAMENT')]:
+    SCENARIOS[f'{name}-idle-unhomed'] = idle(f'M84\n{command} TOOL=0')
+    SCENARIOS[f'{name}-idle-unhomed-mounted'] = idle(
+        f'M84\n{command} RELEASE=0', mounted=True, left=0)
+
 # Reference fixtures remain callable for regression comparisons, but the
 # dropdown contains only current trajectories and useful safety cases.
 CURRENT_REPLAYS = (

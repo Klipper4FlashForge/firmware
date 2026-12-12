@@ -45,10 +45,12 @@ class Database(BaseHTTPRequestHandler):
 # The shipped print lifecycle a pause/resume scenario runs, by section. The
 # whole files also declare extras the desktop fixture has no hardware for.
 PRINT_MACROS = {
-    'ff-filament.cfg': ['_FF_FILAMENT', '_FF_FILAMENT_PREP', '_FF_FILAMENT_FINISH',
-                        'LOAD_FILAMENT', 'UNLOAD_FILAMENT', '_FF_NOZZLE_WIPE', 'PURGE'],
+    'ff-filament.cfg': ['_FF_FILAMENT', '_FF_FILAMENT_PREP', '_FF_FILAMENT_TRAVEL',
+                        '_FF_FILAMENT_FINISH', 'LOAD_FILAMENT', 'UNLOAD_FILAMENT', '_FF_NOZZLE_WIPE', 'PURGE'],
     'ff-print-macros.cfg': ['PAUSE', 'RESUME', 'CANCEL_PRINT', 'END_PRINT', '_FF_JOB',
                             '_FF_NOZZLE_CLEAN'],
+    # Homing with a head on the carriage docks it first.
+    'ff-toolchange.cfg': ['G28'],
 }
 
 
