@@ -295,5 +295,9 @@ jobs:
           # package on it. That is worth saying with the flag, not just in
           # prose people scroll past.
           prerelease: true
+          # A draft is visible to the maintainers only, so a release can be
+          # installed on a real printer before anyone else is offered it.
+          # Publishing it is a button on the release page.
+          draft: true
           name: ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
