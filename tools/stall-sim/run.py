@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run real klippy against a real-time MCU on a CPU budget the size of the
-printer's, start a print of a large file, and see what stalls the host.
+printer's, start a print, and see what stalls the host.
 
     work/creator5-sim/venv/bin/python3.12 tools/stall-sim/run.py --size-mb 32
+    work/creator5-sim/venv/bin/python3.12 tools/stall-sim/run.py --cancel-after 15
 
 klippy is the pinned fork plus our extras. The MCU is Klipper's linux MCU with
 GPIO and ADC stubbed out, so its scheduler and deadlines run against the real
@@ -71,6 +72,15 @@ def _parse_metadata(path):
     return result
 '''
 
+FAN_COUNTER = '''
+
+_uncounted_request = GCodeRequestQueue.queue_gcode_request
+def _queue_gcode_request(self, value):
+    logging.info("stallsim: fan update queued")
+    _uncounted_request(self, value)
+GCodeRequestQueue.queue_gcode_request = _queue_gcode_request
+'''
+
 CONFIG = '''
 [mcu]
 serial: {work}/mcu.tty
@@ -108,6 +118,32 @@ check_gain_time: 10000
 timeout: 3600
 
 [ff_print]
+
+[exclude_object]
+
+# The printer drives its part fan this way: M106 is a macro over fan_generic.
+[fan_generic fanM106]
+pin: gpio6
+
+[gcode_macro M106]
+gcode:
+    SET_FAN_SPEED FAN=fanM106 SPEED={{ params.S|default(255)|float / 255.0 }}
+
+[extruder]
+step_pin: gpio10
+dir_pin: gpio11
+enable_pin: gpio12
+microsteps: 16
+rotation_distance: 8
+nozzle_diameter: 0.4
+filament_diameter: 1.75
+heater_pin: gpio13
+sensor_type: Generic 3950
+sensor_pin: analog1
+control: watermark
+min_temp: 0
+max_temp: 300
+min_extrude_temp: 0
 
 [gcode_macro FF_BEFORE_PRINT_START]
 gcode:
@@ -147,6 +183,24 @@ def patch_clock(tree):
         'while ((unsigned long)ts.tv_nsec >= NSECS) {')
 
 
+def share_clock(tree):
+    """Time klippy by the clock the linux MCU reads. A real host and MCU differ
+    by parts per million; the two monotonic clocks of one machine need not (10%
+    apart under WSL2), which the MCU would be charged with."""
+    klippy = os.path.join(tree, 'klippy')
+    helper = os.path.join(klippy, 'chelper', 'pyhelper.c')
+    with open(helper) as f:
+        text = f.read()
+    if 'CLOCK_MONOTONIC_RAW' not in text:
+        return
+    with open(helper, 'w') as f:
+        f.write(text.replace('CLOCK_MONOTONIC_RAW', 'CLOCK_MONOTONIC'))
+    # The fork builds its helper with the MIPS cross compiler.
+    subprocess.run([sys.executable, '-c', 'import chelper;'
+                    'chelper.GCC_CMD = "gcc"; chelper.get_ffi()'],
+                   cwd=klippy, check=True)
+
+
 def build():
     """A copy of the pinned klippy with our extras, and its linux MCU."""
     base = os.path.join(ROOT, 'work', 'creator5-sim')
@@ -166,6 +220,12 @@ def build():
                     os.path.join(tree, '.config'))
         patch_clock(tree)
     shutil.copytree(OVERLAY, os.path.join(tree, 'klippy'), dirs_exist_ok=True)
+    share_clock(tree)
+    # Harness-only: every fan change that goes on its way to the MCU.
+    with open(os.path.join(tree, 'klippy', 'extras', 'output_pin.py'),
+              'r+') as f:
+        if FAN_COUNTER not in f.read():
+            f.write(FAN_COUNTER)
     # Harness-only, in the copy: how long the print-start parse itself takes.
     with open(os.path.join(tree, 'klippy', 'extras', 'ff_print.py'), 'a') as f:
         f.write(PARSE_TIMER)
@@ -190,6 +250,21 @@ def make_gcode(path, size_mb, tower_keys=True, tower=False):
         f.write('; enable_prime_tower = %d\n; wipe_tower_x = 165\n' % tower +
                 '; wipe_tower_y = 250\n; prime_tower_width = 35\n'
                 if tower_keys else '; enable_prime_tower = 0\n')
+
+
+def make_object_gcode(path, lines, fan_every):
+    """One object holding the whole plate, as a sliced single part is, with the
+    fan changes inside it that cooling makes."""
+    with open(path, 'w') as f:
+        f.write('EXCLUDE_OBJECT_DEFINE NAME=PART CENTER=60,60'
+                ' POLYGON=[[10,10],[110,10],[110,110],[10,110]]\n'
+                'G90\nM83\nEXCLUDE_OBJECT_START NAME=PART\n')
+        for i in range(lines):
+            f.write('G1 X%d Y%d E0.05 F3000\n'
+                    % (10 + i % 2 * 5, 10 + i // 2 % 20))
+            if fan_every and i % fan_every == 0:
+                f.write('M106 S%d\n' % (128 + i // fan_every % 2 * 127))
+        f.write('EXCLUDE_OBJECT_END NAME=PART\n')
 
 
 class Api:
@@ -261,6 +336,11 @@ def main():
                    help='say the prime tower is enabled')
     p.add_argument('--block', type=float, default=0,
                    help='control: also block the reactor this long in the parse')
+    p.add_argument('--cancel-after', type=float,
+                   help='print one object instead and cancel it this many'
+                        ' seconds in')
+    p.add_argument('--fan-every', type=int, default=50,
+                   help='with --cancel-after: a fan change every N moves')
     p.add_argument('--gcode', help='print this file instead of a generated one')
     p.add_argument('--cpu', type=float, default=100 / SLOWDOWN,
                    help='klippy CPU quota, percent of one host core')
@@ -271,7 +351,9 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     tree, elf = build()
     name = 'print.gcode'
-    if a.gcode:
+    if a.cancel_after is not None:
+        make_object_gcode(os.path.join(WORK, name), 100000, a.fan_every)
+    elif a.gcode:
         shutil.copy(a.gcode, os.path.join(WORK, name))
     else:
         make_gcode(os.path.join(WORK, name), a.size_mb,
@@ -316,6 +398,7 @@ def main():
         api.send('gcode/script', script='SDCARD_PRINT_FILE FILENAME=' + name)
         start = time.time()
         probe, worst, shutdown = Api(uds), 0., None
+        cancel_at = a.cancel_after
         while time.time() - start < a.watch and shutdown is None:
             sent = time.time()
             try:
@@ -324,6 +407,9 @@ def main():
                 shutdown = str(e)
                 break
             worst = max(worst, time.time() - sent)
+            if cancel_at is not None and time.time() - start > cancel_at:
+                api.send('gcode/script', script='EXCLUDE_OBJECT NAME=PART')
+                cancel_at = None
             if info['state'] != 'ready':
                 shutdown = info['state_message']
             time.sleep(.1)
@@ -337,13 +423,20 @@ def main():
             host.wait()
         mcu.kill()
         mcu.wait()
+    if a.cancel_after is not None:
+        text = open(log, errors='replace').read()
+        after = text.partition('Excluding object PART')[2]
+        print('fan updates queued after the cancel: %d'
+              % after.count('stallsim: fan update queued'))
+        print('file read to the end: %s'
+              % ('yes' if 'Finished SD card print' in after else 'no'))
     seen = set()
     for line in open(log, errors='replace'):
         kind = line[:20]
         if kind in seen:
             continue
         seen.add(kind)
-        if re.search(r'stallsim:|ff_print:|Resetting prediction|Timer too close|Lost communication|'
+        if re.search(r'stallsim: parse|ff_print:|Resetting prediction|Timer too close|Lost communication|'
                      r'Transition to shutdown|Missed scheduling|Traceback', line):
             print('  log: ' + line.rstrip()[:200])
     if shutdown:

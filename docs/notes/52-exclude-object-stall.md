@@ -1,37 +1,41 @@
 # Cancelling an object stalls the host into "Timer too close"
 
-**Status: diagnosed, not fixed.** The measurements below are from a Creator 5 Pro
-running the current mod; the fix at the end is written but unwritten to code.
+**Status: fixed in `exclude_object.py`, verified in the simulator, not yet on a
+printer.**
 
 Cancelling an object mid-print — `EXCLUDE_OBJECT NAME=…`, what Mainsail's and
-HelixScreen's "cancel this object" buttons send — makes Klipper read the rest of the
-file as fast as the SD reader can go, with no motion to pace it. On this two-core
-SoC the reactor falls far enough behind that an MCU timer expires and the eboard
-shuts down with `Timer too close`.
+HelixScreen's "cancel this object" buttons send — makes Klipper read the rest of
+that object with no motion to pace it. On a printer this ended in an MCU
+shutting down with `Timer too close`.
 
 It needs a *cancel*. Merely slicing with objects defined is harmless.
 
 ## The chain
 
-1. `EXCLUDE_OBJECT NAME=…` reaches `_exclude_object`, which calls
-   `_register_transform()` and installs `ExcludeObject` as a `gcode_move` move
-   transform.
-2. Every move now enters `ExcludeObject.move()`. Inside a cancelled object
-   `_test_in_excluded_region()` is true, so the move goes to `_ignore_move()`,
-   which updates Python state and **returns without calling
-   `next_transform.move()`**. Nothing is queued to the toolhead.
-3. `virtual_sdcard.work_handler` is paced by that queue: normally `gcode.run_script`
-   blocks once the lookahead buffer fills, and that backpressure is the reader's
-   only throttle. Its own yields are one `reactor.pause(self.reactor.NOW)` per
-   8192-byte read, plus a `gcode_mutex.test()` check.
-4. With every move discarded there is no backpressure. At ~24.8 bytes/line for a
-   typical sliced file that is **~330 lines dispatched between reactor yields**.
-5. The eboard's soft-PWM output (`queue_digital_out oid=15` in the shutdown dump,
-   re-queued every ~0.1–0.2 s) misses its refresh deadline. The eboard raises
-   `Timer too close` and Klipper transitions to shutdown.
+1. `EXCLUDE_OBJECT` installs `ExcludeObject` as a `gcode_move` transform.
+2. A move inside a cancelled object returns without reaching the toolhead, so
+   `virtual_sdcard` is no longer throttled by the lookahead queue.
+3. Only moves are skipped. `M106` still runs, and each one queues a fan update,
+   which now arrive as fast as the file can be read.
+4. One of them ends up scheduled in the MCU's past. The part fan is a soft-PWM
+   output on the eboard, the kind of output that failed on the printer.
 
-When the whole plate is one object — a single Benchy — cancelling it means every
-remaining move is discarded, and the reader runs unthrottled to end of file.
+In `tools/stall-sim` (five runs each, an object of 100,000 moves cancelled
+mid-print): with a fan change every 50 moves, three of five shut down; with
+none, or with fan changes held while skipping, none did. Exactly where step 4
+loses its margin is not known.
+
+Pausing the reactor between skipped moves does not address step 3. In the one
+simulator run tried, under its duty-cycle throttle, it left the skip crawling.
+
+## The fix
+
+While moves are being skipped, each fan keeps only the latest speed asked of it
+and applies it just before the next move that reaches the toolhead. Only commands
+from the file being printed are held, so a cancelled print still turns the fans
+off. It wraps
+`set_speed_from_command` on every `fan` and `fan_generic`, which `M106`,
+`M107` and `SET_FAN_SPEED` all go through.
 
 ## What the logs show
 
@@ -75,35 +79,11 @@ which 1,880 ms is that one `+=`. It is a real hazard for a plate of many objects
 a very high-point polygon — 129 KB of DEFINE takes 10.4 s — but it is not this bug.
 `tools/gcode-bench/` holds the harnesses.
 
-## The fix
-
-Restore pacing on the discard path. `ExcludeObject` should yield to the reactor
-while ignoring moves, the way `toolhead._check_pause` already does from inside gcode
-processing:
-
-```python
-# _ignore_move, after the state update
-now = self.reactor.monotonic()
-if now >= self._next_yield:
-    self._next_yield = now + 0.020
-    self.reactor.pause(now + 0.001)   # let MCU timers be serviced
-```
-
-`exclude_object.py` is an extra, and `pkgs/klipper` already overlays extras from
-`payload/klipper/klippy/extras/` — that is how the toolchanger extras ship — so this
-is a supported shape and not the half-overwritten tree `pkgs/klipper/build.sh` warns
-about.
-
-Open: the yield interval is a guess against a ~0.1–0.2 s soft-PWM deadline and wants
-measuring. The spin rate can be measured without moving the machine — with an object
-defined *and* excluded every `G1` is discarded, so a few thousand moves can be fed to
-a live klippy to time the starvation window directly.
-
 ## Reproducing
 
-1. Slice anything as a single object with `EXCLUDE_OBJECT_DEFINE` (Orca emits it by
-   default).
-2. Start the print and let it reach steady printing.
-3. Cancel that one object from the UI.
-4. Watch `/usr/data/logs/printer.log`. Expect `Excluding object …`, then tens of
-   seconds of reactor lateness, then `MCU 'eboard' shutdown: Timer too close`.
+```sh
+work/creator5-sim/venv/bin/python3.12 tools/stall-sim/run.py --cancel-after 15
+```
+
+`qa/simulator/test_print_start_stall.py` checks that the fan updates are not
+queued while skipping.

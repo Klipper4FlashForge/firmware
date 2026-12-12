@@ -72,6 +72,7 @@ def build_transform(tool="extruder2", position=(0., 0., 0., 100.)):
     eo.last_position = [0., 0., 0., 0.]
     eo.current_object = None
     eo.excluded_objects = ["BAD"]
+    eo.held_fans = {}
     eo.get_position()
     return eo
 
@@ -180,3 +181,113 @@ def test_large_adjustment_logs_complete_diagnostic(caplog):
     assert "large E correction -20.000000 mm for extruder" in messages
     assert "normal=0.000000/20.000000" in messages
     assert "xyz_offset=" in messages
+
+
+class Fan:
+    def __init__(self):
+        self.speeds = []
+
+    def set_speed_from_command(self, value):
+        self.speeds.append(value)
+
+
+class SDCard:
+    from_sd = True
+
+    def is_cmd_from_sd(self):
+        return self.from_sd
+
+
+class Printer:
+    """The lookups the connect handler makes."""
+    def __init__(self, toolhead, fans):
+        self.objects = {"toolhead": toolhead, "virtual_sdcard": SDCard()}
+        self.fans = fans
+
+    def lookup_object(self, name, default=None):
+        return self.objects.get(name, default)
+
+    def lookup_objects(self, module):
+        return [(name, type("Obj", (), {"fan": fan}))
+                for name, fan in self.fans.items() if name.split()[0] == module]
+
+
+def build_with_fans(*names):
+    eo = build_transform(tool="extruder", position=(0., 0., 0., 0.))
+    eo.initial_extrusion_moves = 0
+    fans = {name: Fan() for name in names}
+    eo.printer = Printer(eo.toolhead, fans)
+    eo._handle_connect()
+    return eo, fans
+
+
+@pytest.mark.parametrize("name", ["fan", "fan_generic fanM106"])
+def test_fan_changes_among_skipped_moves_wait_for_a_real_one(name):
+    eo, fans = build_with_fans(name)
+    fan = fans[name]
+    fan.set_speed_from_command(.2)
+
+    eo.current_object = "BAD"
+    for i in range(100):
+        eo.move([float(i), 0., 0., 0.], 20.)
+        fan.set_speed_from_command(.5 if i % 2 else 1.)
+    assert fan.speeds == [.2]
+
+    eo.current_object = None
+    seen = []
+    eo.next_transform.move = lambda pos, speed: seen.append(list(fan.speeds))
+    eo.move([200., 0., 0., 0.], 20.)
+
+    # Only the latest, and before the move it is meant to cool.
+    assert seen == [[.2, .5]]
+
+
+def test_each_fan_keeps_its_own_held_speed():
+    eo, fans = build_with_fans("fan_generic part", "fan_generic chamber")
+    eo.current_object = "BAD"
+    fans["fan_generic part"].set_speed_from_command(1.)
+    fans["fan_generic chamber"].set_speed_from_command(.3)
+
+    eo.current_object = None
+    eo.move([1., 0., 0., 0.], 20.)
+
+    assert fans["fan_generic part"].speeds == [1.]
+    assert fans["fan_generic chamber"].speeds == [.3]
+
+
+def test_a_later_fan_command_replaces_a_held_one():
+    eo, fans = build_with_fans("fan")
+    eo.current_object = "BAD"
+    fans["fan"].set_speed_from_command(1.)
+
+    eo.current_object = None
+    fans["fan"].set_speed_from_command(0.)      # e.g. the print's end G-code
+    eo.move([1., 0., 0., 0.], 20.)
+
+    assert fans["fan"].speeds == [0.]
+
+
+def test_a_held_fan_speed_does_not_reach_the_next_print():
+    eo, fans = build_with_fans("fan")
+    eo.current_object = "BAD"
+    fans["fan"].set_speed_from_command(1.)
+
+    eo._reset_state()
+    eo.move([1., 0., 0., 0.], 20.)
+
+    assert fans["fan"].speeds == []
+
+
+def test_a_fan_off_from_outside_the_file_is_not_held():
+    """CANCEL_PRINT inside a skipped object: current_object stays set, and no
+    real move is coming."""
+    eo, fans = build_with_fans("fan")
+    fans["fan"].set_speed_from_command(1.)
+    eo.current_object = "BAD"
+    fans["fan"].set_speed_from_command(.5)      # held, from the file
+
+    eo.printer.objects["virtual_sdcard"].from_sd = False
+    fans["fan"].set_speed_from_command(0.)
+
+    assert fans["fan"].speeds == [1., 0.]
+    assert eo.held_fans == {}

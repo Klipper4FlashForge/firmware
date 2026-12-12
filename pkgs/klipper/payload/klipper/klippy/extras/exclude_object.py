@@ -63,6 +63,36 @@ class ExcludeObject:
 
     def _handle_connect(self):
         self.toolhead = self.printer.lookup_object('toolhead')
+        for module in ('fan', 'fan_generic'):
+            for _, obj in self.printer.lookup_objects(module):
+                self._hold_while_skipping(obj.fan)
+
+    def _hold_while_skipping(self, fan):
+        # A skipped move takes no time, so the fan changes between skipped
+        # moves would reach the MCU as fast as the file can be read, and one
+        # ends up scheduled in its past ("Timer too close"). Keep the latest
+        # instead, and apply it when something next really moves.
+        apply_speed = fan.set_speed_from_command
+        # Only the file's own commands are held. current_object stays set after
+        # a print is cancelled inside a skipped object, and the fan-off that
+        # follows has no move coming to release it.
+        sdcard = self.printer.lookup_object('virtual_sdcard', None)
+
+        def set_speed_from_command(value):
+            if (self.next_transform is not None
+                    and sdcard is not None and sdcard.is_cmd_from_sd()
+                    and self._test_in_excluded_region()):
+                self.held_fans[fan] = (apply_speed, value)
+            else:
+                self.held_fans.pop(fan, None)
+                apply_speed(value)
+
+        fan.set_speed_from_command = set_speed_from_command
+
+    def _release_fans(self):
+        held, self.held_fans = self.held_fans, {}
+        for apply_speed, value in held.values():
+            apply_speed(value)
 
     def _unregister_transform(self):
         if self.next_transform:
@@ -81,6 +111,7 @@ class ExcludeObject:
         self.objects = []
         self.excluded_objects = []
         self.current_object = None
+        self.held_fans = {}
 
     def _reset_file(self):
         self._reset_state()
@@ -202,6 +233,7 @@ class ExcludeObject:
                 self.xyz_offset, self.last_excluded_xyz)
 
     def _normal_move(self, newpos, speed):
+        self._release_fans()
         state = self._state_for_move()
         if state['was_ignored']:
             self._calculate_adjustment(state)

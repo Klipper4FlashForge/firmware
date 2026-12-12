@@ -111,6 +111,9 @@ both printer models or through every real-world workflow.
   for a purge string before `RESUME`. `LOAD_FILAMENT`, `UNLOAD_FILAMENT` and
   `PURGE` also refuse a paused printer that is not homed instead of homing it
   with the print on the bed. Not yet run on a printer.
+- Cancelling one object mid-print no longer risks a `Timer too close` shutdown.
+  Fan changes inside the cancelled object are held, and the latest is applied
+  when the print next moves. Not yet confirmed on a printer.
 - The filament counter no longer jumps by hundreds of metres, turns negative
   or resets the print time at a tool change
   ([#46](https://github.com/Klipper4FlashForge/firmware/issues/46)). Not yet

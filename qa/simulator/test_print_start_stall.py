@@ -1,4 +1,4 @@
-"""Real klippy starts a print against a real-time MCU on a printer-sized CPU
+"""Real klippy prints against a real-time MCU on a printer-sized CPU
 budget, and has to survive it: see tools/stall-sim/run.py.
 
 Run explicitly with the simulator environment prepared (the venv and klipper
@@ -16,10 +16,14 @@ PYTHON = os.environ.get('CREATOR5_SIM_PYTHON',
                         str(ROOT / 'work/creator5-sim/venv/bin/python3.12'))
 
 
+def simulate(*options):
+    return subprocess.run(
+        [PYTHON, str(ROOT / 'tools/stall-sim/run.py'), *options],
+        capture_output=True, text=True, timeout=400)
+
+
 def start_print(*options):
-    result = subprocess.run(
-        [PYTHON, str(ROOT / 'tools/stall-sim/run.py'), '--watch', '25',
-         *options], capture_output=True, text=True, timeout=400)
+    result = simulate('--watch', '25', *options)
     # Without the parse the print never started, and survival means nothing.
     assert 'stallsim: parse took' in result.stdout, result.stdout + result.stderr
     return result
@@ -42,3 +46,14 @@ def test_the_simulation_catches_a_reactor_blocked_past_a_clock_wrap():
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert 'Resetting prediction variance' in result.stdout
+
+
+def test_cancelling_an_object_does_not_flood_the_mcu_with_its_fan_changes():
+    result = simulate('--cancel-after', '15', '--watch', '45')
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'file read to the end: yes' in result.stdout, result.stdout
+    # The shutdown this prevents is intermittent; the flood behind it is not.
+    queued = int(result.stdout.split(
+        'fan updates queued after the cancel: ')[1].split()[0])
+    assert queued < 10, result.stdout
