@@ -141,6 +141,17 @@ PURGE TOOL=1 PURGE_TEMP=220 LENGTH=50  ; app's clearNozzlePrint purge + cold wip
 * All geometry, feeds, the temperature table and the per-tool chute nudges
   are variables of `[gcode_macro _FF_FILAMENT]`.
 
+## Nozzle brush
+
+`AFC_BRUSH` wipes the mounted nozzle on the rubber pad at the front right and
+returns to where it started. Run it from the console or your own G-code;
+nothing in the mod calls it. It lifts 5 mm before travelling and lowers
+vertically at the end. As with `PURGE`, keep parts out of the front-right
+corner: the head goes down to the rubber there.
+
+If `printer.cfg` already has its own `[gcode_macro AFC_BRUSH]`, yours replaces
+this one. Delete it to use the shipped macro.
+
 ---
 
 ## Runout and clogs

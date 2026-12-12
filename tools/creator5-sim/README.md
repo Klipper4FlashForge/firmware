@@ -113,7 +113,7 @@ dock exit, speed comparisons, missing grab sensors and failed unlocks.
 
 ## Brush movements outside the normal print region
 
-`brush.cfg` contains `AFC_BRUSH` with an explicit staged return added to the supplied wiping sequence. Run its brush,
+The shipped `ff-afc.cfg` defines `AFC_BRUSH`, with a staged return after the wiping sequence. Run its brush,
 print-travel recovery and subsequent swap scenario with:
 
 ```sh
@@ -135,7 +135,7 @@ fails the real Klipper limit check rather than expanding Z270.
 The original `RESTORE_GCODE_STATE` without `MOVE=1` only restored modes,
 leaving the nozzle at X245 Y7 Z5. The scenario's following combined XYZ move
 then returned diagonally, which could lower the nozzle during travel when
-resuming a low print layer. The macro now saves the starting nozzle XYZ and
+resuming a low print layer. The macro saves the starting nozzle XYZ and
 returns explicitly: raise vertically to at least saved Z + 5 mm, finish that
 move, return XY inside the clear region (or return Y at the X245 boundary before
 returning an outside X), finish XY travel, and finally lower vertically to saved Z. Only
@@ -152,8 +152,8 @@ coordinate-based clearance checks, not a physical collision model.
 The catalog includes return-to-Z1 and return-to-Z100 scenes. Tests verify the
 actual planned trajectory has no mixed XY/Z brush segments and reaches zero
 XY velocity before starting the final Z descent. Absolute and relative print
-continuations now start at the restored print XYZ. These changes affect the
-simulator's brush macro; nothing has been installed onto the real printer.
+continuations start at the restored print XYZ. These are simulation results;
+the macro is not verified on a real printer.
 
 ### Optimized clear travel
 
@@ -308,10 +308,9 @@ The 25% acceleration increase is not a 25% time reduction: native planner
 estimates save about 0.09 s per swap, largely in unlock and the first lock;
 the second lock is mostly constant-speed motion.
 
-The optimized brush is still a separate macro edit: merge `AFC_BRUSH` and
-`_AFC_BRUSH_RETURN` from `tools/creator5-sim/brush.cfg` into the existing brush
-configuration if applying that work too. The toolchanger Python/config edit
-alone does not install the brush. Restore the backed-up files and restart
+The brush is a separate macro edit: copy `AFC_BRUSH` and `_AFC_BRUSH_RETURN`
+from `pkgs/klipper-config/payload/config/ff-afc.cfg` if applying that work too.
+The toolchanger Python/config edit alone does not install the brush. Restore the backed-up files and restart
 Klipper to revert the trial.
 
 ## What is modeled

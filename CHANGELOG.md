@@ -32,6 +32,10 @@ both printer models or through every real-world workflow.
   HelixScreen's AFC backend drive all three. Installs and loads in the
   replica; not yet run on a printer. See
   [Filament and spools](docs/filament-and-spools.md).
+- `AFC_BRUSH` wipes the mounted nozzle on the rubber pad at the front right
+  and returns to where it started. Nothing calls it on its own. A
+  `[gcode_macro AFC_BRUSH]` of yours in `printer.cfg` replaces the shipped one.
+  Not yet run on a printer.
 - Gentler return to the print after a tool change: `[AFC] z_hop` lifts the
   old head before it leaves the print and brings the new one back at that
   height, `[ff_toolchange] dock_retract` pulls filament back while the new head

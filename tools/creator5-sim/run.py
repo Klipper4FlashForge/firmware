@@ -100,7 +100,6 @@ enable_force_move: True
 path: {output}
 [pause_resume]
 [display_status]
-[include {Path(__file__).with_name('brush.cfg').resolve()}]
 ''']
     pin = 0
     for axis in 'xyz':
@@ -307,7 +306,7 @@ def main():
                ROOT / 'pkgs/klipper-config/payload/config/printer.base.cfg',
                Path(__file__), Path(__file__).with_name('host.py'),
                Path(__file__).with_name('creator5_sim.py'), Path(__file__).with_name('motor.cfg'),
-               Path(__file__).with_name('brush.cfg'), Path(__file__).with_name('scenarios.py')]
+               Path(__file__).with_name('scenarios.py')]
     sources.extend((ROOT / 'pkgs/klipper/payload/klipper/klippy/extras').glob('*.py'))
     hashes = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
     hashes['klipper_tree'] = klipper.name
