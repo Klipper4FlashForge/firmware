@@ -6,8 +6,12 @@ both printer models or through every real-world workflow.
 
 ## Unreleased
 
+## v20261212 — 2026-12-12
+
 ### Added
 
+- The printer records which city its release is named for, in
+  `/usr/data/anvil/etc/release-city`. Release tags are now the date alone.
 - Bed-mesh probing lifts 2 mm above the previous trigger instead of back to one
   fixed height before every point, which shortens `BED_MESH_CALIBRATE`
   noticeably. The first move still goes to Z 5, and a calculated height under

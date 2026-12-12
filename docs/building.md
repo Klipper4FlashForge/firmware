@@ -86,19 +86,20 @@ MODEL=Creator5 make build         # just the non-Pro
 Releases are built by `.github/workflows/release.yml`, on a pushed tag:
 
 ```sh
-git tag v20260824-nova-kakhovka
-git push origin v20260824-nova-kakhovka
+git tag v20261212
+git push origin v20261212
 ```
 
-The tag is `v<YYYYMMDD>-<city>`: the release date, and a Ukrainian city under
-occupation. Write `docs/releases/<tag>.md` before you tag -- a short paragraph
+The tag is `v<YYYYMMDD>`, the release date. Each release is named for a
+Ukrainian city under occupation: put the name in
+`pkgs/anvil-core/payload/etc/release-city`, which reaches the printer as
+`/usr/data/anvil/etc/release-city`. Write `docs/releases/<tag>.md` before you tag -- a short paragraph
 on that city -- and the workflow appends it to the release notes; without one
 it publishes a bare line saying releases are named this way, and warns in the
-job log. Only the date reaches the package — FlashForge's installer reads
-the version field as a number and compares it against what is on the machine,
-so `anvil-20260824` is what the filename says and the codename lives in the
-tag and the release title. A `workflow_dispatch` run has no tag; it builds and
-uploads the packages as a workflow artefact and publishes nothing.
+job log. The package filename carries the same date: FlashForge's installer
+reads the version field as a number and compares it against what is on the
+machine. A `workflow_dispatch` run has no tag; it builds and uploads the
+packages as a workflow artefact and publishes nothing.
 
 Nothing about the release job is privileged. The stock FlashForge packages and
 the factory image it tests against are large but public (`ghzserg/FF`), pinned

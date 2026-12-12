@@ -14,10 +14,10 @@ name: release
 # archive change under us while the gates kept reporting green against a
 # different firmware than they were written for.
 #
-# TAGS. `v<YYYYMMDD>-<city>`, e.g. v20260824-nova-kakhovka: the release date,
-# and the name of a Ukrainian city under occupation. Only the date reaches the
-# package filename -- the installer's version field is a date and nothing else
-# -- so the city is carried by the tag and the release title.
+# TAGS. `v<YYYYMMDD>`, e.g. v20261212: the release date, with a trailing letter
+# for a later release of the same line. Each release is named for a Ukrainian
+# city under occupation; pkgs/anvil-core/payload/etc/release-city carries the
+# name onto the printer and docs/releases/<tag>.md tells its story.
 
 on:
   push:
@@ -115,9 +115,9 @@ jobs:
         run: |
           cat > config.env <<CFG
           MOD_NAME=anvil
-          # The tag is v<YYYYMMDD>-<city>; the package version is the date
-          # alone. FlashForge's installer reads this as the software version
-          # and it is compared as a number, so the codename stays in the tag.
+          # The tag is v<YYYYMMDD>, and the package version is what follows
+          # the v. FlashForge's installer reads it as the software version
+          # and compares it as a number.
           # A manual run has no tag -- GITHUB_REF_NAME would be the branch --
           # so leave it empty and let the build stamp today's UTC date.
           # The optional trailing letter is the same-day re-release

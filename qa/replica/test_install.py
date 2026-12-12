@@ -145,6 +145,12 @@ def test_app_startup_still_loads_the_kernel_modules(box):
 
 # ------------------------------------------------------------- the wrapper
 
+def test_the_printer_says_which_city_its_release_is_named_for(box):
+    city = box.file(MODDIR + "/etc/release-city")
+    assert city.exists and city.text.strip(), (
+        "no city in %s/etc/release-city" % MODDIR)
+
+
 def test_the_wrapper_is_installed(box):
     """A shebang, not an ELF. The stock binary still sitting here means the
     install did not take -- and that must fail rather than be tolerated,
