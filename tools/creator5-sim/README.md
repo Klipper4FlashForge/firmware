@@ -84,6 +84,19 @@ toolchanger macros from `ff-toolchange.cfg` raise gear acceleration by 25%
 back to the simplified fixed-delay model for experiments. All simulator
 settings apply only to the generated desktop config.
 
+## Pause, load and resume
+
+A filament load in a pause leaves the carriage at the purge chute, behind the
+docks. The `resume-*`, `jog-*` and `cancel-from-chute` scenes run the shipped
+`PAUSE`, `RESUME`, `CANCEL_PRINT` and filament macros through AFC's renames.
+They are fixtures, not part of the public replay. `SIM_GUARD ENABLE=1` holds
+the scenario's own moves to two rules: Y travel only at machine X≤`x_safe`,
+and no lowering of Z during XY travel.
+
+```sh
+work/creator5-sim/venv/bin/python3.12 tools/creator5-sim/run.py --scenario resume-from-chute
+```
+
 ## Verify
 
 The simulator lane is opt-in, so a normal `make qa` does not require desktop

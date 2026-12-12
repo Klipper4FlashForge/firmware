@@ -186,7 +186,6 @@ def test_whole_catalog_is_published_in_one_replay():
         assert not any('baseline' in name or name == 'faster' for name in traces)
         assert 'all-pairs' not in traces
         assert 'all-pairs-trajectory' in traces
-        assert all(t['inputs']['settings']['dock_shortcuts'] == 1 for t in traces.values())
         assert all(trace['verified'] for trace in traces.values())
         assert not traces['brush-offset']['brush_warnings']
         assert traces['heating']['model']['initial_temperature'] == 25
@@ -197,7 +196,7 @@ def test_whole_catalog_is_published_in_one_replay():
         (folder / 'traces.json').write_text(json.dumps(cached))
         # Updating a scene preserves the catalog in the same replay file.
         result = subprocess.run([PYTHON, str(SIM / 'run.py'), '--output', output,
-                                 '--scenario', 'swap', '--dock-shortcuts', '0'],
+                                 '--scenario', 'swap', '--withdrawal-speed', '10'],
                                 capture_output=True, text=True, timeout=90)
         assert result.returncode == 0, result.stdout + result.stderr
         updated = json.loads((folder / 'traces.json').read_text())
@@ -712,3 +711,45 @@ def test_async_unlock_partial_scheduling_failure_finishes_docking_but_never_with
     assert planned_endpoint(seats[-1])[0] == pytest.approx(trace['model']['docks'][0][0])
     assert not any(m['phase'] == 'release T0' and m['direction'][0] < 0 for m in trace['moves'])
     assert any(e['kind'] == 'async_unlock_failed' for e in trace['events'])
+
+
+# The simulator's SIM_GUARD holds every move after the pause to two rules: Y
+# travel only at machine X <= x_safe, and no lowering of Z while travelling.
+@pytest.mark.parametrize('scenario', [
+    'resume-after-load', 'resume-from-chute', 'resume-outside',
+    'resume-offset', 'resume-after-purge'])
+def test_resume_after_pause_reaches_the_print_clear_of_the_docks(scenario):
+    trace = run('resume', scenario=scenario)
+    assert trace['dock_warnings'] == []
+    assert trace['summary']['errors'] == []
+    assert [c['passed'] for c in trace['checks']] == [True]
+    # The last XY travel is level, at or above the height the head ends at.
+    moves = trace['motion_commands']
+    travel = [c for c in moves
+              if c['start'][:2] != pytest.approx(c['end'][:2])][-1]
+    assert travel['start'][2] == pytest.approx(travel['end'][2])
+    assert travel['end'][2] >= moves[-1]['end'][2] - 1e-6
+
+
+@pytest.mark.parametrize('scenario', [
+    'jog-after-load', 'jog-after-offset-load', 'jog-after-idle-load'])
+def test_filament_operation_leaves_the_head_clear_for_a_straight_move(scenario):
+    trace = run('jog', scenario=scenario)
+    assert trace['dock_warnings'] == []
+    assert trace['summary']['errors'] == []
+    assert [c['passed'] for c in trace['checks']] == [True]
+
+
+def test_cancel_from_the_chute_docks_the_head_without_crossing():
+    trace = run('cancel', scenario='cancel-from-chute')
+    assert trace['dock_warnings'] == []
+    assert trace['summary']['errors'] == []
+    assert trace['summary']['mounted'] is None
+
+
+def test_resume_with_the_motors_off_moves_nothing():
+    trace = run('unhomed', scenario='resume-unhomed')
+    assert trace['verified']
+    assert any('Must home' in e for e in trace['summary']['errors'])
+    # Nothing after the head was left at the chute.
+    assert trace['motion_commands'][-1]['end'][:2] == pytest.approx([275, 254])

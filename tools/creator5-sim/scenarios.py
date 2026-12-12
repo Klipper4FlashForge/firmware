@@ -250,6 +250,74 @@ for x in (150, 280):
         'label': f'Brush X{x} · optimized clear travel', 'settings': {}, 'gcode': gcode,
     }
 
+
+
+def paused(tool=0, x=192, y=97, z=10, during='LOAD_FILAMENT', then='RESUME',
+           guard=True):
+    """Pause a print at XYZ, do something in the pause, then `then` under guard.
+
+    SIM_GUARD makes every move after it obey the dock corridor and never lower
+    Z while travelling in XY."""
+    return f"""PREP
+SET_KINEMATIC_POSITION X=150 Y=150 Z=10
+T{tool}
+G90
+G1 X{x} Y{y} Z{z} F12000
+M400
+SIM_BEGIN
+PAUSE
+{during}
+M400
+SIM_GUARD ENABLE={int(guard)}
+{then}
+M400
+SIM_REPORT
+"""
+
+
+def resumed(tool=0, x=192, y=97, z=10, during='LOAD_FILAMENT', guard=True):
+    check = f'RESUME\nM400\nSIM_CHECK TOOL={tool} X={x} Y={y} Z={z}'
+    return paused(tool, x, y, z, during, check, guard)
+
+
+# Where a failed load or a jog leaves the head: in the chute, behind the docks.
+AT_CHUTE = 'LOAD_FILAMENT\nG90\nG1 X275 F2400'
+PAUSE_SCENES = {
+    'resume-after-load': ('Resume after a load in pause', resumed()),
+    'resume-from-chute': ('Resume with the head at the chute', resumed(during=AT_CHUTE)),
+    'resume-outside': ('Resume to a point beyond x_safe', resumed(x=280, during=AT_CHUTE)),
+    'resume-offset': ('Resume with T3 at machine X250.2',
+                      resumed(tool=3, x=249.9, during=AT_CHUTE)),
+    'resume-after-purge': ('Resume from the wipe spot, below the print',
+                           resumed(z=30, during='PURGE\nG1 X266.5')),
+    'jog-after-load': ('Straight jog after a load in pause',
+                       paused(then='G1 X192 Y97 F6000\nM400\nSIM_CHECK TOOL=0 X=192 Y=97')),
+    'jog-after-offset-load': ('Straight T3 jog after a load in pause',
+                              paused(tool=3, then='G1 X192 Y97 F6000\nM400\nSIM_CHECK TOOL=3 X=192 Y=97')),
+    'jog-after-idle-load': ('Straight jog after an idle load keeping the head',
+                            """PREP
+SET_KINEMATIC_POSITION X=150 Y=150 Z=10
+LOAD_FILAMENT TOOL=0 RELEASE=0
+M400
+SIM_GUARD ENABLE=1
+G1 X192 Y97 F6000
+M400
+SIM_CHECK TOOL=0 X=192 Y=97
+SIM_REPORT
+"""),
+    'cancel-from-chute': ('Cancel with the head at the chute',
+                          paused(during=AT_CHUTE,
+                                 then='CANCEL_PRINT\nM400\nSIM_CHECK TOOL=-1')),
+}
+for name, (label, gcode) in PAUSE_SCENES.items():
+    SCENARIOS[name] = {'label': label, 'gcode': gcode, 'settings': {},
+                       'print_macros': True}
+SCENARIOS['resume-unhomed'] = {
+    'label': 'Resume with the motors off', 'settings': {}, 'print_macros': True,
+    'gcode': resumed(during=AT_CHUTE + '\nM84', guard=False),
+    'expected_error': 'Must home',
+}
+
 # Reference fixtures remain callable for regression comparisons, but the
 # dropdown contains only current trajectories and useful safety cases.
 CURRENT_REPLAYS = (

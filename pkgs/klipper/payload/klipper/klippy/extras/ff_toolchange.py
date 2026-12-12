@@ -199,6 +199,8 @@ class _ToolTransform:
         self.toolchange = toolchange
         self.next_transform = None
         self.tool = None
+        # Route moves round the docks (x_safe), for a return to the print.
+        self.routing = False
 
     def _offsets(self):
         tool = self.tool
@@ -214,22 +216,32 @@ class _ToolTransform:
         if offsets is not None:
             target[:3] = [newpos[i] + offsets[i] for i in range(3)]
         afc = self.toolchange.printer.lookup_object('AFC', None)
-        if afc is not None and str(afc.current_state) == 'Restoring':
-            current = list(self.next_transform.get_position())
-            safe_x = self.toolchange.x_safe
-            if abs(target[1] - current[1]) > 1e-6 and max(current[0], target[0]) > safe_x:
-                # AFC restores a nozzle position through this transform.
-                # Route in machine XY after applying the incoming tool's
-                # offsets. Y travel must stay clear of the occupied docks.
-                if current[0] > safe_x:
-                    current[0] = safe_x
-                    self.next_transform.move(list(current), speed)
-                if target[0] > safe_x:
-                    current[1] = target[1]
-                    self.next_transform.move(list(current), speed)
-                # If the destination is inside the corridor, the remaining
-                # diagonal is clear; otherwise this final move changes X only.
+        if self.routing or (afc is not None
+                            and str(afc.current_state) == 'Restoring'):
+            self._clear_docks(target, speed)
         return self.next_transform.move(target, speed)
+
+    def _clear_docks(self, target, speed):
+        """Make the moves that must come before going to `target`.
+
+        A return to the print (AFC's restore, a resume) starts wherever the
+        head was left -- a dock exit, the purge chute behind the docks --
+        and one straight line from there can cross the parked tools. These
+        are machine XY, with the mounted tool's offsets already applied, and
+        Y travel stays at X <= x_safe."""
+        current = list(self.next_transform.get_position())
+        safe_x = self.toolchange.x_safe
+        if (abs(target[1] - current[1]) <= 1e-6
+                or max(current[0], target[0]) <= safe_x):
+            return
+        if current[0] > safe_x:
+            current[0] = safe_x
+            self.next_transform.move(list(current), speed)
+        if target[0] > safe_x:
+            current[1] = target[1]
+            self.next_transform.move(list(current), speed)
+        # If the destination is inside the corridor, the remaining diagonal
+        # is clear; otherwise the move to `target` changes X only.
 
     def get_position(self):
         base = self.next_transform.get_position()
@@ -426,6 +438,12 @@ class FFToolchange:
         self.gcode.register_command(
             'UNSELECT_TOOL', self.cmd_UNSELECT_TOOL,
             desc=self.cmd_UNSELECT_TOOL_help)
+        self.gcode.register_command(
+            'FF_RESUME_APPROACH', self.cmd_FF_RESUME_APPROACH,
+            desc=self.cmd_FF_RESUME_APPROACH_help)
+        self.gcode.register_command(
+            'FF_LEAVE_DOCKS', self.cmd_FF_LEAVE_DOCKS,
+            desc=self.cmd_FF_LEAVE_DOCKS_help)
         self.gcode.register_command(
             'FF_RUNOUT_ARM', self.cmd_FF_RUNOUT_ARM,
             desc=self.cmd_FF_RUNOUT_ARM_help)
@@ -1507,6 +1525,60 @@ class FFToolchange:
 
     cmd_SELECT_TOOL_help = ("Grab a head by its physical number (T=<n> |"
                             " TOOL=T<n>); T<n> is AFC's, through its map")
+
+    def _all_homed(self):
+        toolhead = self.printer.lookup_object('toolhead')
+        status = toolhead.get_status(self.reactor.monotonic())
+        return all(a in status['homed_axes'] for a in 'xyz')
+
+    cmd_FF_RESUME_APPROACH_help = (
+        "Bring the head over a saved position, clear of the docks and at or"
+        " above its height, so restoring it only lowers Z")
+
+    def cmd_FF_RESUME_APPROACH(self, gcmd):
+        """FF_RESUME_APPROACH [NAME=PAUSE_STATE] [SPEED=<mm/s>]
+
+        RESUME runs this ahead of BASE_RESUME, whose restore is one straight
+        XYZ line from wherever the pause left the head."""
+        gcode_move = self.printer.lookup_object('gcode_move')
+        state = gcode_move.saved_states.get(gcmd.get('NAME', 'PAUSE_STATE'))
+        # Nothing saved, or not homed: nothing to move to safely, and the
+        # restore that follows reports why.
+        if state is None or not self._all_homed():
+            return
+        pause_resume = self.printer.lookup_object('pause_resume')
+        speed = gcmd.get_float('SPEED', pause_resume.recover_velocity,
+                               above=0.)
+        target = state['last_position']
+        position = gcode_move.last_position
+        if position[2] < target[2]:
+            position[2] = target[2]
+            gcode_move.move_with_transform(position, speed)
+        position[:2] = target[:2]
+        self.gcode_transform.routing = True
+        try:
+            gcode_move.move_with_transform(position, speed)
+        finally:
+            self.gcode_transform.routing = False
+
+    cmd_FF_LEAVE_DOCKS_help = "Move X back to x_safe if the head is beyond it"
+
+    def cmd_FF_LEAVE_DOCKS(self, gcmd):
+        """FF_LEAVE_DOCKS [SPEED=<mm/s>]
+
+        X only, so a head at the purge chute comes out the way it went in
+        and a straight move or jog from there stays clear of the docks."""
+        speed = gcmd.get_float('SPEED', 40., above=0.)
+        if not self._all_homed():
+            return
+        gcode_move = self.printer.lookup_object('gcode_move')
+        offsets = self.gcode_transform._offsets()
+        # x_safe is a machine coordinate; the position is the tool's.
+        safe_x = self.x_safe - (offsets[0] if offsets is not None else 0.)
+        position = gcode_move.last_position
+        if position[0] > safe_x:
+            position[0] = safe_x
+            gcode_move.move_with_transform(position, speed)
 
     def cmd_SELECT_TOOL(self, gcmd):
         self._toolchange(gcmd, self._tool_arg(gcmd))

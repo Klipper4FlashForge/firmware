@@ -61,12 +61,14 @@ class Creator5Sim:
         self.brush_runs, self.motion_commands, self.brush_warnings = [], [], []
         self.dock_warnings = []
         self.selection_active = False
+        # SIM_GUARD: hold the scenario's own moves to the dock rules too.
+        self.guard = False
         self.readings = {}
         self.heater_state = {}
         self.phase = 'setup'
         self.begin = None
         self.gcode = self.printer.lookup_object('gcode')
-        for name in ['LOCK', 'LOAD', 'UNLOAD', 'BEGIN', 'CHECK', 'REPORT', 'RAW_MOVE']:
+        for name in ['LOCK', 'LOAD', 'UNLOAD', 'BEGIN', 'CHECK', 'REPORT', 'RAW_MOVE', 'GUARD']:
             self.gcode.register_command('SIM_' + name, getattr(self, 'cmd_' + name))
         self.gcode.register_output_handler(self.output_message)
         process = self.gcode._process_commands
@@ -177,7 +179,8 @@ class Creator5Sim:
             command = dict(start=start, end=list(position), speed=speed, phase=self.phase)
             # AFC's restore_pos is part of a selection too: it runs after
             # ff_toolchange clears its changing flag and returns from _grab.
-            if self.selection_active or self.phase.startswith(('grab ', 'release ')):
+            if (self.guard or self.selection_active
+                    or self.phase.startswith(('grab ', 'release '))):
                 if (abs(position[1] - start[1]) > 1e-6 and
                         max(start[0], position[0]) > self.tc.x_safe + 1e-6):
                     crossed = []
@@ -191,6 +194,10 @@ class Creator5Sim:
                     self.dock_warnings.append(dict(kind='unsafe_dock_y_travel',
                                                    crossed_docks=crossed, **command))
                     raise self.printer.command_error('Unsafe dock move: Y travel outside dock clearance')
+            if self.guard and position[2] < start[2] - 1e-6 and any(
+                    abs(position[i] - start[i]) > 1e-6 for i in (0, 1)):
+                self.dock_warnings.append(dict(kind='descending_travel', **command))
+                raise self.printer.command_error('Unsafe move: lowering Z during XY travel')
             if self.phase == 'brush':
                 y_travel = abs(position[1] - start[1]) > 1e-6
                 z_travel = abs(position[2] - start[2]) > 1e-6
@@ -550,6 +557,10 @@ class Creator5Sim:
         finally:
             self.phase = previous
 
+    def cmd_GUARD(self, gcmd):
+        self.toolhead.wait_moves()
+        self.guard = bool(gcmd.get_int('ENABLE'))
+
     def cmd_UNLOAD(self, gcmd):
         self.event('filament_unload', tool=gcmd.get_int('TOOL'))
 
@@ -567,9 +578,10 @@ class Creator5Sim:
         afc = self.printer.lookup_object('AFC')
         position = self.printer.lookup_object('gcode_move').get_status(0)['gcode_position']
         issues = []
-        if self.mounted != tool or status['current_tool'] != tool or not status['state_ok']:
+        mounted = None if tool < 0 else tool
+        if self.mounted != mounted or status['current_tool'] != tool or not status['state_ok']:
             issues.append(f'Physical/toolchange state mismatch: {self.mounted}, {status}')
-        if afc.current != f'e{tool}':
+        if tool >= 0 and afc.current != f'e{tool}':
             issues.append(f'AFC selected {afc.current}, expected e{tool}')
         for i, axis in enumerate('XYZ'):
             target = gcmd.get_float(axis, None)

@@ -42,15 +42,42 @@ class Database(BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = respond
 
 
+# The shipped print lifecycle a pause/resume scenario runs, by section. The
+# whole files also declare extras the desktop fixture has no hardware for.
+PRINT_MACROS = {
+    'ff-filament.cfg': ['_FF_FILAMENT', '_FF_FILAMENT_PREP', '_FF_FILAMENT_FINISH',
+                        'LOAD_FILAMENT', 'UNLOAD_FILAMENT', '_FF_NOZZLE_WIPE', 'PURGE'],
+    'ff-print-macros.cfg': ['PAUSE', 'RESUME', 'CANCEL_PRINT', 'END_PRINT', '_FF_JOB'],
+}
+
+
+def shipped_macros():
+    lines = []
+    for filename, names in PRINT_MACROS.items():
+        source = configparser.RawConfigParser(strict=False)
+        source.read(ROOT / 'pkgs/klipper-config/payload/config' / filename)
+        for name in names:
+            section = 'gcode_macro ' + name
+            lines.append(f'[{section}]')
+            for key, value in source.items(section):
+                value = value.replace('\n', '\n    ')
+                lines.append(f'{key}:\n    {value.strip()}' if key == 'gcode' else f'{key}: {value}')
+    return '\n'.join(lines)
+
+
 def config(output, port, args):
     base = configparser.RawConfigParser(strict=False, inline_comment_prefixes=('#', ';'))
     base.read(ROOT / 'pkgs/klipper-config/payload/config/printer.base.cfg')
     limits = '\n'.join(f'{key}: {base.get("printer", key)}' for key in
                        ['kinematics', 'max_velocity', 'max_accel', 'max_z_velocity', 'max_z_accel'])
+    # The dock lane entry is an arc, and Klipper only answers G2/G3 with this.
+    arcs = '\n'.join(f'{key}: {value}' for key, value in base.items('gcode_arcs'))
     lines = [f'''[mcu]
 serial: /dev/null
 [printer]
 {limits}
+[gcode_arcs]
+{arcs}
 [creator5_sim]
 output: {output / 'trace.json'}
 sensor_delay: {args.sensor_delay}
@@ -96,6 +123,7 @@ microsteps: 16
 rotation_distance: 7
 nozzle_diameter: 0.4
 filament_diameter: 1.75
+max_extrude_only_distance: 200
 control: watermark
 min_temp: 0
 max_temp: 320
@@ -127,13 +155,12 @@ initial_duration: 0
 contact_speed: {args.contact_speed}
 withdrawal_speed: {args.withdrawal_speed}
 contact_accel: {args.contact_accel}
-[gcode_macro LOAD_FILAMENT]
-gcode:
-    SIM_LOAD TOOL={{params.TOOL}}
-[gcode_macro UNLOAD_FILAMENT]
-gcode:
-    SIM_UNLOAD TOOL={{params.TOOL}}
 ''')
+    if args.print_macros:
+        lines.append('[fan_generic chamber_fan]\npin: gpio100\n' + shipped_macros())
+    else:
+        for name in ['LOAD', 'UNLOAD']:
+            lines.append(f'[gcode_macro {name}_FILAMENT]\ngcode:\n    SIM_{name} TOOL={{params.TOOL}}')
     # Reuse shipped native motor macros; full ff-toolchange.cfg also wraps
     # vendor resonance commands absent from the desktop fixture.
     native_motor = configparser.RawConfigParser(strict=False)
@@ -179,6 +206,7 @@ def run_one(name, args, klipper, port):
         if args.unlock_duration is None:
             settings['unlock_duration'] = None
     selected = argparse.Namespace(**vars(args))
+    selected.print_macros = scene.get('print_macros', False)
     for key, value in settings.items():
         setattr(selected, key, value)
     if settings['sensor_delay'] < 0 or (settings['lock_time'] is not None and settings['lock_time'] < 0) or settings['heating_rate'] <= 0:
@@ -271,6 +299,8 @@ def main():
     sources = [ROOT / 'versions.env',
                ROOT / 'pkgs/klipper-config/payload/config/ff-toolchange.cfg',
                ROOT / 'pkgs/klipper-config/payload/config/ff-afc.cfg',
+               ROOT / 'pkgs/klipper-config/payload/config/ff-filament.cfg',
+               ROOT / 'pkgs/klipper-config/payload/config/ff-print-macros.cfg',
                ROOT / 'pkgs/klipper-config/payload/config/printer.base.cfg',
                Path(__file__), Path(__file__).with_name('host.py'),
                Path(__file__).with_name('creator5_sim.py'), Path(__file__).with_name('motor.cfg'),

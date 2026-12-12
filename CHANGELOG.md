@@ -93,6 +93,11 @@ both printer models or through every real-world workflow.
   leave Klipper shut down. Not yet run on a printer.
 - When a temperature reading drops faster than a heater can cool, the heater
   fault now names the sensor and its wiring as the thing to check.
+- `RESUME` after a filament load in a pause no longer drives the head through
+  the docked tools: it goes around them and lowers Z only once over the print
+  ([#45](https://github.com/Klipper4FlashForge/firmware/issues/45)). After a
+  load or unload the head leaves the purge chute in X, so jogging from there is
+  safe too. Simulated; not yet run on a printer.
 - Starting a print of a large file (about 30 MB and up) no longer shuts the
   mainboard down with `Timer too close`. Print start now reads only the first
   and last 512 KB of the file.
