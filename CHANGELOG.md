@@ -96,6 +96,16 @@ both printer models or through every real-world workflow.
 
 ### Fixed
 
+- The nozzle wipe no longer goes about 3 mm into the pad, and the purge lifts to
+  `purge_z` before it runs (it ran at about 7 mm). The stock app's heights are
+  bed-frame ones, so `[gcode_macro _FF_FILAMENT] variable_clean_wipe_z` and
+  `[ff_pa] line_z` are now plain G-code Z, with no tool offsets subtracted: **if
+  your `printer.cfg` sets either, check the value**. Measured by
+  [@sjalife](https://github.com/sjalife); the same fixes are in
+  [@nielssedat](https://github.com/nielssedat)'s
+  [#35](https://github.com/Klipper4FlashForge/firmware/pull/35)
+  ([#42](https://github.com/Klipper4FlashForge/firmware/pull/42)). Not yet
+  confirmed on a printer.
 - HelixScreen and Mainsail can read the toolchanger's configuration again:
   Moonraker answered `403 forbidden by reserved path 'moonraker'` for
   `printer.base.cfg`, every `ff-*.cfg`, `timelapse.cfg` and
