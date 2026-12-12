@@ -68,7 +68,8 @@ class Database(BaseHTTPRequestHandler):
 
 
 def printer_config(output, port):
-    args = argparse.Namespace(overrides=None, **dict(run.DEFAULTS, sensor_delay=0.))
+    args = argparse.Namespace(overrides=None, print_macros=False,
+                              **dict(run.DEFAULTS, sensor_delay=0.))
     run.config(output, port, args)
     shipped = configparser.RawConfigParser(strict=False)
     shipped.read(CONFIG / 'ff-print-macros.cfg')
