@@ -85,6 +85,9 @@ both printer models or through every real-world workflow.
 
 ### Fixed
 
+- Starting a print of a large file (about 30 MB and up) no longer shuts the
+  mainboard down with `Timer too close`. Print start now reads only the first
+  and last 512 KB of the file.
 - A toolchange no longer returns to the print with the new head still
   heating. AFC moved the head back over the part as soon as it had grabbed the
   new head, so the nozzle reached temperature above the model and left blobs

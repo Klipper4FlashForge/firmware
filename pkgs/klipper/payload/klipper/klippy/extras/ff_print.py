@@ -21,8 +21,11 @@
 #
 # Everything derived is also published in get_status as printer.ff_print.*.
 #
-# The command metadata comes from the head of the file. A bounded tail read is
-# additionally used for Orca's resolved prime-tower settings:
+# The command metadata comes from the head of the file, Orca's resolved
+# prime-tower settings from the tail. Nothing else is read: the parse runs on
+# klippy's reactor, and a reactor silent for longer than the mainboard's 32-bit
+# clock takes to wrap (7.16 s) shuts that MCU down. So the cost must not grow
+# with the file.
 #   bed          the first `M140`/`M190 S<t>`
 #   nozzle       the first `M104`/`M109 S<t>`
 #   first tool   the first bare `Tn` -- the file's initial extruder, NOT the
@@ -50,10 +53,11 @@ import re
 
 EXTRUDER_COUNT = 4
 
-# Bounded read: everything parsed sits within ~8 KB of the start on real
-# files, so this is a wide margin rather than a guess.
-HEAD_BYTES = 256 * 1024
-TAIL_BYTES = 256 * 1024
+# Commands and the config block sit within a few KB of their end of the file.
+# The margin is for the first prime-tower outline, which follows whatever the
+# first layer prints before it.
+HEAD_BYTES = 512 * 1024
+TAIL_BYTES = 512 * 1024
 
 # print_stats states that mean the job is over (as opposed to paused mid-print).
 FINISHED_STATES = ('complete', 'cancelled', 'error')
@@ -108,6 +112,10 @@ def _parse_metadata(path):
     # a comma-separated list for wipe_tower_x/y. Match ONLY the single-value
     # lines: those are the coordinates actually used by the generated moves.
     # Reading the tail is bounded, so this does not load a large G-code file.
+    # Orca writes wipe_tower_x/y into every file, tower or not.
+    if re.search(r'^;\s*enable_prime_tower\s*=\s*0\s*$', tail, re.M):
+        return metadata
+
     number = r'([-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))'
 
     def resolved_float(option):
@@ -146,44 +154,6 @@ def _parse_metadata(path):
     brim_end_marker = head.find('; WIPE_TOWER_BRIM_END', brim_marker)
     brim_block = (head[brim_marker:brim_end_marker]
                   if brim_marker >= 0 and brim_end_marker >= 0 else None)
-    if block is None and metadata.get('prime_tower_x') is not None:
-        # A large first object can push the first tower outline beyond the
-        # bounded head buffer. Stream until the first brim instead of loading
-        # the whole file; each new TYPE marker replaces the candidate block.
-        try:
-            candidate = None
-            with open(path, 'rb') as fh:
-                for raw_line in fh:
-                    line = raw_line.decode('utf-8', 'replace')
-                    if ';TYPE:Prime tower' in line:
-                        candidate = [line]
-                    elif candidate is not None:
-                        if '; WIPE_TOWER_BRIM_START' in line:
-                            block = ''.join(candidate)
-                            break
-                        candidate.append(line)
-        except Exception:
-            logging.exception(
-                "ff_print: cannot scan prime-tower outline in '%s'", path)
-    if brim_block is None and metadata.get('prime_tower_x') is not None:
-        # The automatic-brim sentinel is resolved only in the generated
-        # moves. If those moves lie beyond the bounded head buffer, collect
-        # the first brim block with a small streaming scan.
-        try:
-            candidate = None
-            with open(path, 'rb') as fh:
-                for raw_line in fh:
-                    line = raw_line.decode('utf-8', 'replace')
-                    if '; WIPE_TOWER_BRIM_START' in line:
-                        candidate = [line]
-                    elif candidate is not None:
-                        if '; WIPE_TOWER_BRIM_END' in line:
-                            brim_block = ''.join(candidate)
-                            break
-                        candidate.append(line)
-        except Exception:
-            logging.exception(
-                "ff_print: cannot scan prime-tower brim in '%s'", path)
     if block is not None:
         points = []
         current_x = current_y = None
