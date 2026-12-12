@@ -252,24 +252,9 @@ jobs:
         run: |
           set -euo pipefail
           cat > RELEASE_NOTES.md <<'NOTES'
-          Copy the file matching YOUR printer to the root of a FAT32 USB
-          stick and power the machine on. A `Creator5Pro-` package will not
-          install on a Creator 5 and vice versa.
+          Copy the file matching YOUR printer to the root of a FAT32 USB stick and power the machine on. A `Creator5Pro-` package will not install on a Creator 5 and vice versa.
 
-          Every package here was installed into a replica of the printer --
-          the real rootfs running under qemu-mipsel, with the package on a
-          real FAT filesystem that the machine's own app_startup.sh found
-          and installed -- and the machine was booted again afterwards and
-          checked to come up.
-
-          **If the screen stays dark**, the printer is still up: ssh and
-          Mainsail run from their own services, before and independently of
-          the UI, so reach it at `http://<printer-ip>/` or ssh in and read
-          `/usr/data/logs/helixscreen.log`. There is no automatic fallback --
-          `apk del anvil-helixscreen` to boot headless on
-          purpose. **To go back to stock**, put FlashForge's own package on a
-          USB stick and power on. The tests check that the files this depends
-          on are left as FlashForge's own; they do not run the stock flash.
+          **Screen stays dark?** Open `http://<printer-ip>/`, or ssh in and read `/usr/data/logs/helixscreen.log`. **To go back to stock**, flash FlashForge's own package the same way.
 
           ---
 
