@@ -98,6 +98,11 @@ both printer models or through every real-world workflow.
   ([#45](https://github.com/Klipper4FlashForge/firmware/issues/45)). After a
   load or unload the head leaves the purge chute in X, so jogging from there is
   safe too. Simulated; not yet run on a printer.
+- `PURGE` without `PURGE_TEMP` heats to the material AFC records in the head
+  rather than 220 C. A material the temperature table does not name, such as
+  PETG-GF or ABS+, heats like the base material in its name, in `PURGE`,
+  `LOAD_FILAMENT`, `UNLOAD_FILAMENT` and the pre-print nozzle clean
+  ([#36](https://github.com/Klipper4FlashForge/firmware/issues/36)).
 - Starting a print of a large file (about 30 MB and up) no longer shuts the
   mainboard down with `Timer too close`. Print start now reads only the first
   and last 512 KB of the file.
