@@ -85,6 +85,14 @@ both printer models or through every real-world workflow.
 
 ### Fixed
 
+- The filament counter no longer jumps by hundreds of metres, turns negative
+  or resets the print time at a tool change
+  ([#46](https://github.com/Klipper4FlashForge/firmware/issues/46)). Not yet
+  run on a printer.
+- `SAVE_CONFIG` asks for one restart instead of two; the second one could
+  leave Klipper shut down. Not yet run on a printer.
+- When a temperature reading drops faster than a heater can cool, the heater
+  fault now names the sensor and its wiring as the thing to check.
 - Starting a print of a large file (about 30 MB and up) no longer shuts the
   mainboard down with `Timer too close`. Print start now reads only the first
   and last 512 KB of the file.
