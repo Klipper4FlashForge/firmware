@@ -94,6 +94,12 @@ both printer models or through every real-world workflow.
   are listed read-only, but Moonraker still accepts an upload, delete or rename
   of them from a client that asks for one: put your own settings in
   `printer.cfg`. Not yet run on a printer.
+- Heaters no longer lose power for about a second out of every six. Klipper
+  switches a heater off when its statistics timer has not reported for 5 s, and
+  the fork ran that timer every 6 s; it runs every second again. This showed
+  most on the chamber heater, which struggled above 50 °C. Contributed by
+  [@libots](https://github.com/libots) in
+  [klipper#1](https://github.com/Klipper4FlashForge/klipper/pull/1).
 - `PURGE` on a homed printer, run after a print with the part still on the bed,
   no longer docks the head across it: the nozzle wipe lifted only to Z10, and
   now lifts back to the height the head started at before it travels or docks.
