@@ -550,7 +550,10 @@ def _prep_temp(lines):
 
 @pytest.mark.parametrize("lane,params,want", [
     # AFC's own temperature for the lane (Spoolman's) wins...
-    ({"material": "PETG", "extruder_temp": 245}, {}, 245 + 30),
+    ({"material": "PETG", "extruder_temp": 245, "spool_id": 7}, {}, 245 + 30),
+    # ...but only from a linked spool: a temperature left behind by the last
+    # spool does not survive a SET_MATERIAL to another material (#36).
+    ({"material": "PETG", "extruder_temp": 220, "spool_id": None}, {}, 240 + 30),
     # ...else the table by the lane's material...
     ({"material": "PETG", "extruder_temp": None}, {}, 240 + 30),
     ({"material": "petg", "extruder_temp": 0}, {}, 240 + 30),
@@ -570,7 +573,8 @@ def test_load_filament_takes_its_temperature_from_the_heads_afc_lane(lane, param
 
 @pytest.mark.parametrize("lane,want", [
     ({"material": "PETG", "extruder_temp": None}, 240),
-    ({"material": "PETG", "extruder_temp": 250}, 250),
+    ({"material": "PETG", "extruder_temp": 250, "spool_id": 7}, 250),
+    ({"material": "PETG", "extruder_temp": 220}, 240),
     (None, 210),
 ])
 def test_the_nozzle_clean_falls_back_from_afcs_record_to_the_print(lane, want):
