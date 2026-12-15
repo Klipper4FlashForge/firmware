@@ -11,6 +11,8 @@ Packages are published on the
 [Releases page](https://github.com/Klipper4FlashForge/firmware/releases) —
 two files per release, one per model, marked *pre-release* while the mod is
 young. Help and support: [the Discord](https://discord.gg/ggJyfgVA4v).
+If the mod is useful to you, you can
+[buy me a coffee](https://buymeacoffee.com/monstrofil).
 
 > **Unofficial and unaffiliated with FlashForge.** It voids your warranty and
 > you are responsible for your machine. See [Status](#status) for what has
