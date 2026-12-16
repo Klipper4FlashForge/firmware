@@ -611,18 +611,18 @@ class FFToolchange:
         self._hook_afc_restore()
         # The frame after a restart is whatever is on the carriage: klippy
         # restarts do not drop a tool, and leaving the frame at None would
-        # put Z=0 back at the eddy plane, ~3.2 mm into the plate.
-        self.restore_tool_frame()
-        # Mirror the sensors to whatever is on the carriage after a
-        # restart (the app re-arms at print start only; arming outside a
-        # print is harmless -- _FF_RUNOUT ignores it unless printing).
-        tool, _reason = self._current_tool_or_none()
-        if tool is None or tool < 0:
-            self._disarm_runout()
-        else:
-            # No RESET here: the motion sensors' own klippy:ready handler
-            # (which may run after ours) already starts them fresh.
-            self._arm_runout(tool, reset=False)
+        # put Z=0 back at the eddy plane, ~3.2 mm into the plate. The switch
+        # states cannot be read yet, though: the MCU reports them in its
+        # buttons ack, which lands AFTER klippy:ready, so right here every
+        # switch reads RELEASED and a mounted tool looks like a missing one
+        # ("T0,T1,T2,T3 not in the machine"). That answer is not
+        # distinguishable from a real one, so re-derive once the ack is
+        # certainly in -- twice, and only while no job is running.
+        self._restore_carriage_state()
+        for delay in (1.0, 3.0):
+            self.reactor.register_timer(
+                self._late_carriage_state,
+                self.reactor.monotonic() + delay)
         missing = self.uncalibrated_tools()
         if missing:
             self.gcode.respond_info(
@@ -631,6 +631,36 @@ class FFToolchange:
                 " Run TOOL_CALIBRATE_TOOL_OFFSET (or"
                 " FF_IMPORT_FIRMWARE_CONFIG once)"
                 " and SAVE_CONFIG." % ", ".join("T%d" % i for i in missing))
+
+    def _restore_carriage_state(self):
+        """Frame plus clog sensors for whatever is on the carriage."""
+        self.restore_tool_frame()
+        # Mirror the sensors to whatever is on the carriage after a
+        # restart (the app re-arms at print start only; arming outside a
+        # print is harmless -- _FF_RUNOUT ignores it unless printing).
+        tool, _reason = self._current_tool_or_none()
+        if tool is None:
+            return False
+        if tool < 0:
+            self._disarm_runout()
+            return True
+        # No RESET here: the motion sensors' own klippy:ready handler
+        # (which may run after ours) already starts them fresh.
+        self._arm_runout(tool, reset=False)
+        return True
+
+    def _late_carriage_state(self, eventtime):
+        """Re-derive once the MCU's buttons ack has landed.
+
+        A job that somehow started in the first seconds keeps whatever it
+        set itself; outside a job this only re-applies an idempotent frame.
+        """
+        vd = self.printer.lookup_object('virtual_sdcard', None)
+        if vd is not None and vd.get_status(eventtime)['is_active']:
+            return self.reactor.NEVER
+        self._restore_carriage_state()
+        return self.reactor.NEVER
+
 
     def _run(self, script):
         self.gcode.run_script_from_command(script)
@@ -676,9 +706,30 @@ class FFToolchange:
         """CommMgr::checkInLocation -- is `tool` sitting in its dock?"""
         return self._sensor(self.dock_sensors[tool], eventtime)
 
+    def _grabbed_tools(self, eventtime=None):
+        """Which heads read as locked on the carriage, by tool index.
+
+        `extruder_grab1..4` are one switch per head ("head on carriage"), so
+        the index that is pressed IS the identity of what hangs on the
+        carriage. firmwareExe threw that away -- getGrabSensorStatus @0x76f294
+        ignores its tool argument and answers a bare "something is held", and
+        the app then paired that with a remembered now_extruder -- which is
+        why an absent head and a mounted one were indistinguishable.
+
+        Returns None when fewer than EXTRUDER_COUNT switches are configured:
+        then only the OR means anything and the caller must fall back to it.
+        """
+        if len(self.grab_sensors) != EXTRUDER_COUNT:
+            return None
+        return [i for i in range(EXTRUDER_COUNT)
+                if self._sensor(self.grab_sensors[i], eventtime)]
+
     def _grab_sensor(self, eventtime=None):
         """CommMgr::getGrabSensorStatus -- is anything currently grabbed?"""
-        return any(self._sensor(n, eventtime) for n in self.grab_sensors)
+        tools = self._grabbed_tools(eventtime)
+        if tools is None:
+            return any(self._sensor(n, eventtime) for n in self.grab_sensors)
+        return bool(tools)
 
     # ---------------- clog sensor arming ----------------
 
@@ -733,15 +784,23 @@ class FFToolchange:
 
     # ---------------- which tool is mounted ----------------
     #
-    # Derived from the dock sensors every time it is needed; nothing is stored.
+    # Derived from the dock AND lock sensors every time it is needed; nothing
+    # is stored.
     #
     # firmwareExe cannot do this: getGrabSensorStatus ignores its `tool`
     # argument and returns a bare "something is held", so the app keeps an
     # imperative index (now_extruder) set on grab and reset on release and on
-    # every home, read in ~30 places as the truth. Our extruder_pos1..4 are
-    # per-tool and carry that identity directly -- the mounted tool is the one
-    # whose dock is empty -- so nothing can go stale after a touchscreen
-    # print, a power cut mid-change, or a manual swap.
+    # every home, read in ~30 places as the truth. The switches themselves are
+    # per tool on both sides -- extruder_pos1..4 says "head N is in its dock",
+    # extruder_grab1..4 says "head N is locked on the carriage" -- so the
+    # mounted tool has two independent witnesses and nothing can go stale
+    # after a touchscreen print, a power cut mid-change, or a manual swap.
+    #
+    # The lock switch is what keeps a part-populated machine usable: with a
+    # head that is simply not installed (dock empty, no lock), the one on the
+    # carriage is still named, where the vendor's OR left "grabbed + two empty
+    # docks" unanswerable -- which refused every job, T2-only ones included,
+    # until the missing head was put back (seen 11.12.2026).
     #
     # Anything the sensors cannot explain raises rather than guessing. Guessing
     # wrong means driving to another tool's dock and dropping the tool
@@ -753,30 +812,66 @@ class FFToolchange:
         Raises FFToolchangeError on any state the sensors cannot explain."""
         absent = [i for i in range(EXTRUDER_COUNT)
                   if not self._in_location(i, eventtime)]
-        grabbed = self._grab_sensor(eventtime)
         names = ",".join("T%d" % i for i in absent)
+        held = self._grabbed_tools(eventtime)
 
-        if grabbed and not absent:
+        if held is None:
+            # Identity-less machine (fewer than four lock switches): the OR
+            # says "something is held" and nothing more, so the only empty
+            # dock that may be attributed to the carriage is a single one.
+            grabbed = self._grab_sensor(eventtime)
+            if grabbed and not absent:
+                raise FFToolchangeError(
+                    "sensor state is impossible: a tool is grabbed but all %d "
+                    "tools are in their docks. Either a switch is faulty "
+                    "(check with TOOLCHANGE_STATUS) or the carriage is "
+                    "physically mated with a docked tool -- e.g. after a "
+                    "restart mid-change. In that case run %s, jog the "
+                    "carriage clear in +X, and retry."
+                    % (EXTRUDER_COUNT, self.release_macro))
+            if not absent:
+                return -1, "all docks occupied, nothing grabbed"
+            if not grabbed:
+                return -1, "%s not in the machine (dock empty, nothing " \
+                           "grabbed)" % names
+            if len(absent) == 1:
+                return absent[0], "T%d out of its dock and grabbed" % absent[0]
             raise FFToolchangeError(
-                "sensor state is impossible: a tool is grabbed but all %d "
-                "tools are in their docks. Either a switch is faulty (check "
-                "with TOOLCHANGE_STATUS) or the carriage is physically mated "
-                "with a docked tool -- e.g. after a restart mid-change. In "
-                "that case run %s, jog the carriage clear in +X, and retry."
-                % (EXTRUDER_COUNT, self.release_macro))
+                "cannot identify the mounted tool: a tool is grabbed but %d "
+                "docks are empty (%s), and this machine has no per-tool lock "
+                "switch to tell them apart." % (len(absent), names))
+
+        if len(held) > 1:
+            raise FFToolchangeError(
+                "sensor state is impossible: %d heads read as locked on the "
+                "carriage (%s). One of those switches is faulty -- check with "
+                "TOOLCHANGE_STATUS."
+                % (len(held), ",".join("T%d" % i for i in held)))
+
+        if held:
+            tool = held[0]
+            if self._in_location(tool, eventtime):
+                raise FFToolchangeError(
+                    "sensor state is impossible: T%d reads as locked on the "
+                    "carriage AND as sitting in its dock. Either a switch is "
+                    "faulty (check with TOOLCHANGE_STATUS) or the carriage is "
+                    "physically mated with that docked tool -- e.g. after a "
+                    "restart mid-change. In that case run %s, jog the "
+                    "carriage clear in +X, and retry."
+                    % (tool, self.release_macro))
+            rest = [i for i in absent if i != tool]
+            return tool, (
+                "T%d locked on the carriage" % tool
+                + ("" if not rest else
+                   " (docks %s empty as well -- not installed)"
+                   % ",".join("T%d" % i for i in rest)))
+
         if not absent:
             return -1, "all docks occupied, nothing grabbed"
-        if not grabbed:
-            # Dock(s) empty with nothing held: those tools are out of the
-            # machine. Nothing is on the carriage, which is a valid answer --
-            # asking to pick one of them up fails later, in _grab, by name.
-            return -1, "%s not in the machine (dock empty, nothing grabbed)" % names
-        if len(absent) == 1:
-            return absent[0], "T%d out of its dock and grabbed" % absent[0]
-        raise FFToolchangeError(
-            "cannot identify the mounted tool: a tool is grabbed but %d docks "
-            "are empty (%s). Dock the tools that are not in use, then retry."
-            % (len(absent), names))
+        # Dock(s) empty and nothing locked: those heads are out of the
+        # machine. Nothing is on the carriage, which is a valid answer --
+        # asking to pick one of them up fails later, in _grab, by name.
+        return -1, "%s not in the machine (dock empty, nothing grabbed)" % names
 
     def _current_tool_or_none(self, eventtime=None):
         """Non-throwing variant, for reporting only."""
