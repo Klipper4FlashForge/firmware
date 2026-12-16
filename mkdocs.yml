@@ -127,3 +127,4 @@ nav:
           - Migrating to s6: notes/80-s6-migration.md
           - Packaging with apk: notes/85-packaging.md
           - Wipe and extract: notes/86-wipe-and-extract.md
+          - SAVE_CONFIG and G28 after a shutdown: notes/87-save-config-and-g28-after-power-cycle.md
