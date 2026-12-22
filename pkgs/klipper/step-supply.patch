@@ -1,0 +1,60 @@
+Keep the MCUs supplied with steps while a slow host reads short moves.
+
+BGFLUSH_LOW_TIME: when motion was queued by something other than a full
+lookahead queue -- the travel that ends a tool change -- only the flush timer
+sends its steps, and it kept them just 0.2 to 0.4 s ahead. virtual_sdcard
+dispatches 8 KB of G-code without returning to the reactor, which takes this
+host longer than that when the moves are short.
+
+MOVE_SLICE_TIME: from a standstill, send the first steps before working out
+the rest of the queue.
+
+Either way the steps arrived late and the MCU stopped with "Timer too close".
+See docs/notes/54-toolchange-resume-stall.md.
+
+--- a/klippy/toolhead.py
++++ b/klippy/toolhead.py
+@@ -193,11 +193,12 @@
+ BUFFER_TIME_LOW = 1.0
+ BUFFER_TIME_HIGH = 2.0
+ BUFFER_TIME_START = 0.250
+-BGFLUSH_LOW_TIME = 0.200
++BGFLUSH_LOW_TIME = 0.700
+ BGFLUSH_BATCH_TIME = 0.200
+ BGFLUSH_EXTRA_TIME = 0.250
+ MIN_KIN_TIME = 0.100
+ MOVE_BATCH_TIME = 0.500
++MOVE_SLICE_TIME = 0.050
+ STEPCOMPRESS_FLUSH_TIME = 0.050
+ SDS_CHECK_TIME = 0.001 # step+dir+step filter in stepcompress.c
+ MOVE_HISTORY_EXPIRE = 30.
+@@ -337,11 +338,13 @@
+                                     curtime, est_print_time, self.print_time)
+     def _process_moves(self, moves):
+         # Resync print_time if necessary
++        send_slices = False
+         if self.special_queuing_state:
+             if self.special_queuing_state != "Drip":
+                 # Transition from "NeedPrime"/"Priming" state to main state
+                 self.special_queuing_state = ""
+                 self.need_check_pause = -1.
++                send_slices = True
+             self._calc_print_time()
+         # Queue moves into trapezoid motion queue (trapq)
+         next_move_time = self.print_time
+@@ -359,6 +362,15 @@
+                               + move.cruise_t + move.decel_t)
+             for cb in move.timing_callbacks:
+                 cb(next_move_time)
++            if (send_slices
++                and next_move_time >= self.print_time + MOVE_SLICE_TIME):
++                # The first move is due BUFFER_TIME_START from now, which a
++                # slow host can spend on the rest of a long queue: send the
++                # steps of these moves before working out the next ones.
++                self.note_mcu_movequeue_activity(
++                    next_move_time + self.kin_flush_delay,
++                    set_step_gen_time=True)
++                self._advance_move_time(next_move_time)
+         # Generate steps for moves
+         if self.special_queuing_state:
+             self._update_drip_move_time(next_move_time)

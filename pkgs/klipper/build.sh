@@ -33,6 +33,13 @@ _top="klipper-$KLIPPER_VERSION"
 [ -f "$PKG_WORK/src/$_top/klippy/chelper/__init__.py" ] || pkg_die \
     "klipper: no klippy/chelper/__init__.py in $(basename "$KLIPPER_TGZ")"
 
+# Our one change to the fork's own files; it says why itself. --forward: a patch
+# that has already applied means the source tree was not scratch. tools/
+# creator5-sim/setup.py applies the same file, so the simulators run what ships.
+patch -p1 --forward --directory="$PKG_WORK/src/$_top" \
+    < "$PKG_DIR/step-supply.patch" \
+    || pkg_die "step-supply.patch does not apply to klipper $KLIPPER_VERSION -- rebase it against the new pin"
+
 # THE LINK LINE IS KLIPPER'S OWN. Every flag below is copied from COMPILE_ARGS
 # in klippy/chelper/__init__.py -- what the printer would use if it could
 # compile, which it cannot: the stock rootfs has no cc, which is why klippy's

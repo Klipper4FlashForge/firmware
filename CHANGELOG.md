@@ -6,6 +6,13 @@ both printer models or through every real-world workflow.
 
 ## Unreleased
 
+### Fixed
+
+- A print could stop with `Timer too close` right after a toolchange when the
+  next moves were very short, such as support. Klipper now sends movement to the
+  boards further ahead. Reproduced and fixed in the simulator with the print
+  that failed; not yet confirmed on a printer.
+
 ## v20261212 — 2026-12-12
 
 ### Added

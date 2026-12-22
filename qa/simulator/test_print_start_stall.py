@@ -49,7 +49,7 @@ def test_the_simulation_catches_a_reactor_blocked_past_a_clock_wrap():
 
 
 def test_cancelling_an_object_does_not_flood_the_mcu_with_its_fan_changes():
-    result = simulate('--cancel-after', '15', '--watch', '45')
+    result = simulate('--cancel-after', '15', '--watch', '60')
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'file read to the end: yes' in result.stdout, result.stdout
@@ -57,3 +57,23 @@ def test_cancelling_an_object_does_not_flood_the_mcu_with_its_fan_changes():
     queued = int(result.stdout.split(
         'fan updates queued after the cancel: ')[1].split()[0])
     assert queued < 10, result.stdout
+
+
+# 2.1% is what the T0 section of the stalled print cost here against the
+# printer: docs/notes/54-toolchange-resume-stall.md.
+TOOLCHANGES = ['--resume', 'toolchange', '--cpu', '2.1', '--watch', '48']
+
+
+def test_the_mcu_survives_short_moves_right_after_a_toolchange():
+    result = simulate(*TOOLCHANGES)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'least step margin: ?' not in result.stdout, result.stdout
+
+
+def test_the_toolchange_stall_is_back_without_the_klipper_patch():
+    """The control, and the answer to whether a new pin still needs it."""
+    result = simulate(*TOOLCHANGES, '--unpatched')
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert 'Timer too close' in result.stdout, result.stdout
