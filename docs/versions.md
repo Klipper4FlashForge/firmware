@@ -12,7 +12,7 @@ whatever was current when it was built.
 | [Mainsail](https://github.com/mainsail-crew/mainsail) | [`v2.19.0`](https://github.com/mainsail-crew/mainsail/releases/tag/v2.19.0) |
 | [Fluidd](https://github.com/fluidd-core/fluidd) | [`v1.37.5`](https://github.com/fluidd-core/fluidd/releases/tag/v1.37.5) |
 | [Moonraker](https://github.com/Arksine/moonraker) | [`v0.11.0`](https://github.com/Arksine/moonraker/releases/tag/v0.11.0) |
-| [HelixScreen](https://github.com/Klipper4FlashForge/helixscreen) | [`v1.2.0-beta.1-creator5`](https://github.com/Klipper4FlashForge/helixscreen/releases/tag/v1.2.0-beta.1-creator5) |
+| [HelixScreen](https://github.com/Klipper4FlashForge/helixscreen) | [`v1.2.0-beta.2-creator5`](https://github.com/Klipper4FlashForge/helixscreen/releases/tag/v1.2.0-beta.2-creator5) |
 
 How the pieces fit together on the printer — which of them is a service, what
 starts what, and what stays stock — is [How it works](how-it-works.md).

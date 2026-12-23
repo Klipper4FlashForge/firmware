@@ -6,6 +6,13 @@ both printer models or through every real-world workflow.
 
 ## Unreleased
 
+### Changed
+
+- HelixScreen is updated to v1.2.0-beta.2-creator5 (upstream `main` as of
+  2026-12-22, past 1.2.0-beta.2). The Filament panel is now upstream's, with
+  its tool chooser; the panel organised by tool is gone. The tool-offset step
+  in the setup wizard stays. A beta; not yet run on a printer.
+
 ## v20261212 — 2026-12-12
 
 ### Added
