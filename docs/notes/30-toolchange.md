@@ -76,11 +76,28 @@ homing, and never derives it from sensors — because its grab-sensor read
 (`getGrabSensorStatus` @0x76f294) is a plain OR of four bytes: it knows only *that*
 something is held, never *which*.
 
-`ff_toolchange.py` derives identity instead: `extruder_pos1..4` are per-tool dock
-switches, so **the mounted tool is the one whose dock is empty** (while the grab
-sensor is pressed). Exactly-one-empty + held → that tool; all-occupied + held, or
-several-empty + held → abort (faulty switch / ambiguous — refusing beats guessing,
-since guessing wrong would drop the carried tool into another tool's dock).
+`ff_toolchange.py` derives identity from **both** sensor groups: `extruder_pos1..4`
+are per-tool dock switches ("head N is in its dock") and `extruder_grab1..4` are
+per-tool lock switches ("head N is locked on the carriage"). The lock index names
+the mounted head directly; the dock switches cross-check it (that head's dock must
+be empty) and say which other heads are absent. So:
+
+- one lock switch → that tool, no matter how many docks are empty;
+- no lock switch, all docks occupied → nothing mounted;
+- no lock switch, dock(s) empty → those heads are simply not installed (`-1`);
+- lock switch AND its own dock pressed → abort (faulty switch, or the carriage is
+  physically mated with a docked tool after a mid-change restart);
+- two lock switches → abort (one switch is faulty).
+
+Refusing beats guessing, since guessing wrong would drop the carried tool into
+another tool's dock. Machines with fewer than four lock switches fall back to the
+vendor OR, which cannot attribute more than one empty dock to the carriage.
+
+The 11.12.2026 case is why the lock switch is read at all: T0 was not in its dock
+(no lock switch, so out of the machine) while T2 hung on the carriage for a T2-only
+job. The OR path could only say "grabbed, 2 docks empty" and refused to start;
+with the index the machine knows it carries T2 and prints.
+
 Nothing is persisted; the value cannot go stale. `now_extruder` is never written
 (see `40-offsets.md` on why writing the JSON is forbidden), and it is no longer
 read either: the JSON reader was removed, so `TOOLCHANGE_STATUS` reports only
