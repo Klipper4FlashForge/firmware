@@ -97,7 +97,7 @@ def travel(monkeypatch):
     monkeypatch.setattr(tc, "_release",
                         lambda tool: tc.log.append("release T%d" % tool))
 
-    def grab(tool):
+    def grab(tool, min_temp=0.):
         # The real _grab calls this between the lock and the withdraw.
         tc.log.append("lock T%d" % tool)
         tc._retract_in_dock(tool)
@@ -201,3 +201,35 @@ def test_the_hook_wraps_afc_once(travel):
     tc._hook_afc_restore()
 
     assert tc.afc.restore_pos is wrapped
+
+
+@pytest.mark.parametrize("min_temp,docked,want", [
+    (243., True, ["TEMPERATURE_WAIT SENSOR=extruder2 MINIMUM=243.0", "moving"]),
+    (0., True, ["moving"]),
+    (243., False, []),
+])
+def test_a_head_heats_in_its_dock_before_the_carriage_moves_to_it(
+        travel, min_temp, docked, want):
+    """The real _grab, up to its first move: a head that is not there is
+    refused before anything waits for it."""
+    tc, _ = travel
+    del tc._grab
+    tc.contact_accel = tc.contact_speed = 20.
+    tc._dock = lambda tool: (290., 50.)
+    tc._contact_exit = lambda dock_x: 285.
+    tc._in_location = lambda tool: docked
+    tc._poll_until = lambda check, timeout: check()
+
+    class Moving(Exception):
+        pass
+
+    def snapshot():
+        tc.log.append("moving")
+        raise Moving
+    tc._snapshot_motion_state = snapshot
+
+    with pytest.raises(Exception) as err:
+        tc._grab(2, min_temp)
+
+    assert tc.log == want
+    assert (err.type is Moving) == docked, err.value
