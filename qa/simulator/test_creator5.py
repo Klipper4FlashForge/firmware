@@ -83,20 +83,16 @@ def test_production_motor_timing_and_empty_e2_pickup():
                m['time'] >= lock2['time'] for m in trace['moves'])
 
 
-def test_faster_retreat_reduces_planned_time_without_changing_return():
-    baseline = run('baseline', '--soft-docking', '0')
-    faster = run('faster', '--retreat-feed', '4800', '--soft-docking', '0')
-    assert baseline['summary']['duration'] - faster['summary']['duration'] > 2
-    assert [c['position'] for c in baseline['checks']] == [c['position'] for c in faster['checks']]
-
-
-def test_cold_head_waits_at_dock_exit_before_return():
+def test_cold_head_heats_in_its_dock_before_the_carriage_takes_it():
     trace = run('cold', '--temperature', '25', scenario='heating')
     waits = [event for event in trace['events']
              if event['kind'] == 'wait' and event['reason'].startswith('heating')]
     assert waits and sum(event['duration'] for event in waits) > 50
+    assert all(wait['mounted'] is None for wait in waits)
     for wait in waits:
         preceding = [m for m in trace['moves'] if m['time'] < wait['start']]
+        if not preceding:  # the first pickup, from where the scene starts
+            continue
         move = preceding[-1]
         length = (move['start_v'] + move['cruise_v']) * move['accel_t'] / 2
         length += move['cruise_v'] * move['cruise_t']
@@ -269,25 +265,53 @@ def test_demo_center_travel_has_explicit_feed_after_brush():
     assert center['speed'] == 200
 
 
-def test_t0_t3_shorter_trajectory_preserves_speeds_and_return():
-    baseline = run('baseline', '--soft-docking', '0', scenario='t0-t3-baseline')
-    optimized = run('optimized', '--soft-docking', '0', scenario='t0-t3-trajectory')
-    get_op = lambda t: next(op for op in t['operations'] if op['from_tool'] == 0 and op['to_tool'] == 3)
-    assert get_op(optimized)['duration'] < get_op(baseline)['duration'] - .1
-    assert optimized['inputs']['settings']['retreat_feed'] == baseline['inputs']['settings']['retreat_feed'] == 1500
-    assert optimized['dock_warnings'] == []
-    assert optimized['checks'][-1]['position'] == baseline['checks'][-1]['position']
-    first = next(c for c in optimized['motion_commands'] if c['phase'] == 'release T0')
-    assert first['start'][:2] == [150, 150]
-    assert first['end'][:2] == [250, 20]
-    assert first['speed'] == 500
-    assert first['start'][2] == first['end'][2]
-    # Dock engagement, pullback and retreat feeds remain the factory values.
-    for trace in [baseline, optimized]:
-        commands = [c for c in trace['motion_commands'] if c['phase'] == 'grab T3']
-        assert next(c for c in commands if c['end'][:2] == [297, 260])['speed'] == 90
-        assert next(c for c in commands if c['start'][:2] == [297, 260] and c['end'][0] == 277)['speed'] == 80
-        assert next(c for c in commands if c['start'][0] == 277 and c['end'][0] == 250)['speed'] == 25
+def end_speed(move):
+    return move['cruise_v'] - move['accel'] * move['decel_t']
+
+
+def test_dock_approach_turns_into_the_lane_without_stopping(tmp_path):
+    overrides = tmp_path / 'corner.cfg'
+    overrides.write_text('[ff_toolchange]\ncorner_radius: 0\n')
+    corner = run('corner', '--overrides', str(overrides), scenario='t0-t3-trajectory')
+    arc = run('arc', scenario='t0-t3-trajectory')
+    assert arc['checks'][-1]['position'] == corner['checks'][-1]['position']
+    x_safe = 250
+    for phase, dock_y, start in [('release T0', 20, [150, 150]),
+                                 ('grab T3', 260, [x_safe, 20])]:
+        def into_lane(trace):
+            moves = [m for m in trace['moves'] if m['phase'] == phase]
+            return moves, next(i for i, m in enumerate(moves) if m['direction'][0] > 0
+                               and m['start'][:2] == pytest.approx([x_safe, dock_y]))
+        moves, lane = into_lane(arc)
+        assert moves[0]['start'][:2] == start
+        turn = moves[:lane]
+        # A straight run, then the arc: all of it clear of the parked heads,
+        # and at speed from one segment into the next.
+        assert len(turn) > 5
+        assert all(planned_endpoint(m)[0] <= x_safe + 1e-6 for m in turn)
+        assert all(m['start'][2] == planned_endpoint(m)[2] for m in turn)
+        assert all(end_speed(m) > 20 for m in turn)
+        assert moves[lane]['start_v'] == pytest.approx(end_speed(turn[-1]))
+        assert moves[lane]['start_v'] > 400
+        # The control: a square corner all but stops there.
+        moves, lane = into_lane(corner)
+        assert moves[lane]['start_v'] < 40
+
+
+def test_new_head_retracts_in_its_dock_and_primes_back_over_the_print():
+    trace = run('retract', scenario='t0-t3-trajectory')
+    # Pushing or pulling filament with the head standing still.
+    filament = [c for c in trace['motion_commands']
+                if c['start'][:3] == c['end'][:3] and c['start'][3] != c['end'][3]]
+    dock = trace['model']['docks'][3]
+    pull = [c for c in filament if c['start'][:2] == dock]
+    assert [c['end'][3] - c['start'][3] for c in pull] == [pytest.approx(-.4)]
+    # X150 Y150 in T3's frame.
+    returned = [c for c in filament
+                if c['start'][:2] == pytest.approx([150.3, 149.7])]
+    assert [c['end'][3] - c['start'][3] for c in returned] == [pytest.approx(.4)]
+    commands = trace['motion_commands']
+    assert commands.index(pull[0]) < commands.index(returned[0])
 
 
 def test_shorter_trajectory_handles_every_tool_pair():
@@ -455,10 +479,10 @@ def assert_rubber_speed_limit(trace):
 
 def test_soft_seating_limits_planned_speed_for_every_head():
     trace = run('soft-all', scenario='all-pairs-trajectory')
-    assert trace['model']['soft_docking']
-    assert trace['model']['contact_speed'] == 70
-    assert trace['model']['withdrawal_speed'] == 35
-    assert trace['model']['contact_accel'] == 150
+    # The values tuned on a printer, which the shipped config leaves alone.
+    assert trace['model']['contact_speed'] == 20
+    assert trace['model']['withdrawal_speed'] == 20
+    assert trace['model']['contact_accel'] == 50
     assert not trace['model']['async_unlock']
     for motor in trace['motor_moves']:
         assert motor['accel'] == (1.875 if motor['distance'] < 0 or motor['distance'] > .05 else 1.25)
@@ -482,6 +506,7 @@ def test_soft_seating_limits_planned_speed_for_every_head():
 
 def test_deceleration_in_rubber_is_gentle_for_all_heads():
     trace = run('gentle-rubber', scenario='all-pairs-trajectory')
+    braked = set()
     for m in trace['moves']:
         if not m['phase'].startswith(('grab ', 'release ')) or m['direction'][0] <= 0 or m['decel_t'] <= 1e-9:
             continue
@@ -489,6 +514,8 @@ def test_deceleration_in_rubber_is_gentle_for_all_heads():
         dock_x, _ = trace['model']['docks'][tool]
         if planned_endpoint(m)[0] > dock_x - trace['model']['contact_depth'] + 1e-5:
             assert m['accel'] <= trace['model']['contact_accel']
+            braked.add(m['phase'])
+    assert braked == {f'{phase} T{tool}' for phase in ('grab', 'release') for tool in range(4)}
 
 
 def test_async_motor_completion_is_reported_without_extending_return_time():
@@ -508,68 +535,59 @@ def test_async_motor_completion_is_reported_without_extending_return_time():
 
 def test_normal_approach_then_single_low_acceleration_seat():
     trace = run('soft-ease', scenario='t0-t3-trajectory')
-    dock_x, _ = trace['model']['docks'][3]
-    exit_x = dock_x - trace['model']['contact_depth'] - trace['model']['contact_margin']
-    ease_x = dock_x - trace['model']['ease_distance']
-    moves = [m for m in trace['moves'] if m['phase'] == 'grab T3']
-    approach = [m for m in moves if m['direction'][0] > 0
-                and planned_endpoint(m)[0] <= ease_x + 1e-5]
-    assert len(approach) == 2
-    assert all(m['accel'] == 8000 for m in approach)
-    assert approach[-1]['decel_t'] == pytest.approx(0, abs=1e-8)
-    assert planned_endpoint(approach[0])[0] == pytest.approx(exit_x)
-    assert approach[1]['cruise_v'] == pytest.approx(trace['model']['contact_speed'])
-    assert planned_endpoint(approach[1])[0] == pytest.approx(ease_x)
-    seating = [m for m in moves if m['direction'][0] > 0 and m['start'][0] >= ease_x - 1e-5]
-    assert len(seating) == 1
-    final = seating[0]
-    assert final['start'][0] == pytest.approx(ease_x)
-    assert planned_endpoint(final)[0] == pytest.approx(dock_x)
-    assert final['accel'] == trace['model']['contact_accel']
-    entry_speed = min(trace['model']['contact_speed'],
-                      (2 * trace['model']['contact_accel'] * trace['model']['ease_distance']) ** .5)
-    assert final['start_v'] == pytest.approx(entry_speed, abs=1e-4)
-    assert final['cruise_v'] == pytest.approx(entry_speed)
-    end_v = approach[-1]['cruise_v'] - approach[-1]['accel'] * approach[-1]['decel_t']
-    assert end_v == pytest.approx(final['start_v'], abs=1e-4)
-    assert final['cruise_v'] - final['accel'] * final['decel_t'] == pytest.approx(0)
-    fast_exit = [m for m in moves if m['direction'][0] < 0 and m['cruise_v'] > trace['model']['withdrawal_speed'] + 1e-5]
-    assert fast_exit
-    assert all(max(m['start'][0], planned_endpoint(m)[0]) <= exit_x + 1e-5 for m in fast_exit)
-    free_exit = [m for m in moves if m['direction'][0] < 0
-                 and m['start'][0] <= exit_x + 1e-5]
-    assert len(free_exit) == 1
-    assert free_exit[0]['accel'] == 8000
-    assert free_exit[0]['cruise_v'] == pytest.approx(trace['model']['rail_speed'])
+    model = trace['model']
+    dock_x, _ = model['docks'][3]
+    span_x = dock_x - model['contact_depth'] - model['contact_margin']
+    assert model['ease_distance'] == dock_x - span_x == 5
+    lane = [m for m in trace['moves'] if m['phase'] == 'grab T3'
+            and m['start'][0] >= 250 - 1e-6 and abs(m['direction'][0]) == 1]
+    # In at travel speed, one gentle move to the seat, one gentle move out of
+    # the rubber with the head, and away at travel speed.
+    approach, seat, carried, away = lane
+    assert [planned_endpoint(m)[0] for m in lane] == pytest.approx([span_x, dock_x, span_x, 250])
+    for travel in (approach, away):
+        assert travel['accel'] == model['rail_accel']
+        assert travel['cruise_v'] > 500
+    assert seat['accel'] == carried['accel'] == model['contact_accel']
+    assert seat['cruise_v'] == pytest.approx(model['contact_speed'])
+    assert carried['cruise_v'] == pytest.approx(model['withdrawal_speed'])
+    assert end_speed(seat) == pytest.approx(0, abs=1e-6)
+    assert carried['start_v'] == 0
+    # Neither end of the rubber is a stop.
+    assert end_speed(approach) == pytest.approx(seat['start_v']) == pytest.approx(20)
+    assert end_speed(carried) == pytest.approx(away['start_v']) == pytest.approx(20)
 
 
-def test_faster_contact_reduces_swap_time_without_hardening_final_stop():
-    baseline = run('contact-20', '--contact-speed', '20', '--withdrawal-speed', '20',
-                   '--contact-accel', '50', '--async-unlock', '0', scenario='t0-t3-trajectory')
-    faster = run('contact-40', '--contact-speed', '40', '--withdrawal-speed', '20',
-                 '--contact-accel', '50', '--async-unlock', '0', scenario='t0-t3-trajectory')
-    assert baseline['model']['contact_speed'] == 20
-    assert faster['model']['contact_speed'] == 40
-    assert faster['summary']['mean_swap_seconds'] < baseline['summary']['mean_swap_seconds'] - .7
-    assert_rubber_speed_limit(faster)
-    assert faster['dock_warnings'] == []
-    assert faster['model']['contact_accel'] == baseline['model']['contact_accel'] == 50
-    assert faster['model']['withdrawal_speed'] == baseline['model']['withdrawal_speed'] == 20
+def test_faster_contact_brakes_earlier_instead_of_harder():
+    trace = run('contact-40', '--contact-speed', '40', scenario='t0-t3-trajectory')
+    model = trace['model']
+    assert model['contact_speed'] == 40
+    assert model['contact_accel'] == 50
+    # Stopping from 40 mm/s at 50 mm/s^2 takes 16 mm, not the configured 5.
+    assert model['configured_ease_distance'] == 5
+    assert model['ease_distance'] == pytest.approx(16)
+    assert_rubber_speed_limit(trace)
+    for tool, phase in [(0, 'release T0'), (3, 'grab T3')]:
+        dock_x, _ = model['docks'][tool]
+        seat, = [m for m in trace['moves'] if m['phase'] == phase
+                 and planned_endpoint(m)[0] == pytest.approx(dock_x)]
+        assert seat['start'][0] == pytest.approx(dock_x - 16)
+        assert seat['accel'] == 50
+        assert seat['start_v'] == pytest.approx(40)
+        assert end_speed(seat) == pytest.approx(0, abs=1e-6)
+    assert trace['dock_warnings'] == []
 
 
 def test_carried_exit_is_gentle_and_verified_empty_exit_is_fast():
     trace = run('exit-payload', scenario='t0-t3-trajectory')
-    slow = [m for m in trace['moves'] if m['phase'] == 'grab T3' and m['direction'][0] < 0
-            and m['start'][0] > 277]
-    assert slow and all(m['mounted'] == 3 for m in slow)
     speed, accel = trace['model']['withdrawal_speed'], trace['model']['contact_accel']
-    assert all(m['cruise_v'] <= speed and m['accel'] <= accel for m in slow)
-    # Acceleration and contact speed must stay gentle until the nozzle
-    # clears both rubber and margin, including the second-lock pullback.
+    # Acceleration and speed must stay gentle until the nozzle clears both
+    # rubber and margin.
     dock_x = trace['model']['docks'][3][0]
     exit_x = dock_x - trace['model']['contact_depth'] - trace['model']['contact_margin']
     carried = [m for m in trace['moves'] if m['phase'] == 'grab T3'
-               and m['direction'][0] < 0]
+               and m['direction'][0] < 0 and m['start'][0] > 250]
+    assert all(m['mounted'] == 3 for m in carried)
     for m in carried:
         if max(m['start'][0], planned_endpoint(m)[0]) > exit_x + 1e-5:
             assert m['accel'] <= accel
@@ -593,13 +611,18 @@ def test_carried_exit_is_gentle_and_verified_empty_exit_is_fast():
 
 def test_failed_unlock_never_uses_fast_empty_withdrawal():
     trace = run('held-on-error', '--fail-unlock', scenario='t0-t3-trajectory', success=False)
-    retreats = [m for m in trace['moves'] if m['phase'] == 'release T0' and m['direction'][0] < 0]
+    retreats = [m for m in trace['moves'] if m['phase'] == 'release T0'
+                and m['direction'][0] < 0 and m['start'][0] > 250]
+    # Backs out of the rubber before each of the two further attempts.
+    assert len(retreats) == 2
     assert all(m['mounted'] == 0 and m['cruise_v'] <= trace['model']['withdrawal_speed']
                and m['accel'] <= trace['model']['contact_accel'] for m in retreats)
 
 
-def test_contact_speed_assertion_detects_old_fast_entry():
-    trace = run('factory', '--soft-docking', '0', scenario='t0-t3-baseline')
+def test_contact_speed_assertion_detects_a_fast_entry():
+    trace = run('fast', '--contact-speed', '70', '--contact-accel', '150', scenario='t0-t3-trajectory')
+    assert_rubber_speed_limit(trace)
+    trace['model']['contact_speed'] = 20
     with pytest.raises(AssertionError):
         assert_rubber_speed_limit(trace)
 
@@ -621,17 +644,31 @@ def test_invalid_contact_geometry_fails_before_moving(tmp_path):
     assert not any(c['phase'].startswith(('grab ', 'release ')) for c in trace['motion_commands'])
 
 
-def test_shorter_rubber_region_preserves_mandatory_pickup_pullback(tmp_path):
+def test_deeper_rubber_is_left_gently_all_the_way(tmp_path):
     overrides = tmp_path / 'overrides.cfg'
     overrides.write_text('[ff_toolchange]\ncontact_depth: 10\n')
-    trace = run('short-rubber', '--overrides', str(overrides), scenario='t0-t3-trajectory')
+    trace = run('deep-rubber', '--overrides', str(overrides), scenario='t0-t3-trajectory')
     assert_rubber_speed_limit(trace)
-    second_lock = next(e for e in trace['events'] if e['phase'] == 'grab T3'
-                       and e['kind'] == 'lock' and e.get('action') == 'GRAB2')
-    preceding = [m for m in trace['moves'] if m['phase'] == 'grab T3'
-                 and m['time'] < second_lock['time']]
-    assert planned_endpoint(preceding[-1])[0] == pytest.approx(277)
+    carried, away = [m for m in trace['moves'] if m['phase'] == 'grab T3'
+                     and m['direction'][0] < 0 and m['start'][0] > 250]
+    assert planned_endpoint(carried)[0] == pytest.approx(297 - 10 - 2.5)
+    assert carried['accel'] == trace['model']['contact_accel']
+    assert away['accel'] == trace['model']['rail_accel']
     assert trace['checks'][-1]['passed']
+
+
+def test_second_lock_starts_at_the_dock_and_finishes_on_the_way_out():
+    trace = run('second-lock', scenario='all-pairs-trajectory')
+    grabs = [e for e in trace['events'] if e['kind'] == 'lock' and e['action'] == 'GRAB2']
+    assert len(grabs) == 13
+    for event in grabs:
+        dock = trace['model']['docks'][event['mounted']]
+        lock = next(m for m in trace['motor_moves'] if m['distance'] == pytest.approx(.03)
+                    and m['time'] >= event['time'] - 1e-6)
+        out = next(m for m in trace['moves'] if m['time'] >= event['time'] - 1e-6
+                   and m['direction'][0] < 0)
+        assert out['start'][:2] == dock
+        assert lock['time'] <= out['time'] < lock['time'] + lock['duration']
 
 
 def test_contact_failure_restores_precise_cruise_ratio(tmp_path):
@@ -654,7 +691,7 @@ def test_async_unlock_overlaps_braking_and_keeps_both_withdrawal_gates():
                  and m['accel'] == overlap['model']['contact_accel'])
     finish = final['time'] + final['accel_t'] + final['cruise_t'] + final['decel_t']
     assert start['requested_time'] == pytest.approx(final['time'])
-    assert final['start_v'] == pytest.approx(70, abs=1e-4)
+    assert final['start_v'] == pytest.approx(overlap['model']['contact_speed'], abs=1e-4)
     assert final['time'] <= start['time'] < finish
     assert start['pulse_end'] <= start['completion_estimate']
     seated = next(e for e in overlap['events'] if e['kind'] == 'sensor'
@@ -665,7 +702,21 @@ def test_async_unlock_overlaps_braking_and_keeps_both_withdrawal_gates():
     assert not any(e['kind'] == 'async_unlock_start' for e in sync['events'])
     for a, b in zip(overlap['motor_moves'], overlap['motor_moves'][1:]):
         assert b['time'] >= a['time'] + a['duration'] - 1e-6
-    assert start['motor_serialization_delay'] > 0  # previous GRAB2 is respected
+
+
+def test_async_unlock_waits_for_a_second_lock_still_moving(tmp_path):
+    overrides = tmp_path / 'slow-lock.cfg'
+    overrides.write_text("""[gcode_macro FF_MOTOR_GRAB2]
+gcode:
+    MANUAL_STEPPER STEPPER=gear_stepper ENABLE=1 SET_POSITION=0 MOVE=0.03 SPEED=0.01 ACCEL=1.25 SYNC=0
+""")
+    trace = run('slow-lock', '--async-unlock', '1', '--unlock-duration', '1',
+                '--overrides', str(overrides), scenario='t0-t3-trajectory')
+    start = next(e for e in trace['events'] if e['kind'] == 'async_unlock_start')
+    second = next(m for m in trace['motor_moves'] if m['phase'] == 'grab T0'
+                  and m['distance'] == pytest.approx(.03))
+    assert start['motor_serialization_delay'] > 0
+    assert start['time'] == pytest.approx(second['time'] + second['duration'])
 
 
 @pytest.mark.parametrize('flags', [['--fail-unlock'], ['--fail-seat', '0']])
@@ -682,7 +733,7 @@ def test_async_unlock_fault_never_permits_empty_withdrawal(flags):
 
 def test_async_unlock_rejects_unsupported_start(tmp_path):
     overrides = tmp_path / 'unsupported.cfg'
-    overrides.write_text('[creator5_sim]\ndock_support_depth: 10\n')
+    overrides.write_text('[creator5_sim]\ndock_support_depth: 4\n')
     trace = run('unsupported', '--async-unlock', '1', '--unlock-duration', '1', '--overrides', str(overrides), scenario='t0-t3-trajectory', success=False)
     assert any('outside supported rail' in error for error in trace['summary']['errors'])
     assert not any(e['kind'] == 'async_unlock_start' for e in trace['events'])
@@ -755,11 +806,12 @@ def moves_from(trace, point):
     return moves[first:]
 
 
-# PAUSE lifts the head 10 mm over the print; nothing in the pause may undo it.
+# PAUSE lifts the head 10 mm over the print and AFC its z_hop, 2 mm; nothing in
+# the pause may undo it.
 # A job stopped by M25 has no such lift and stays at its own height.
 @pytest.mark.parametrize('scenario, held', [
-    ('purge-in-pause', [192, 97, 40]),
-    ('clean-in-pause', [192, 97, 40]),
+    ('purge-in-pause', [192, 97, 42]),
+    ('clean-in-pause', [192, 97, 42]),
     ('purge-in-sd-pause', [192, 97, 30])])
 def test_purging_in_a_pause_never_lowers_the_head(scenario, held):
     trace = run('purge', scenario=scenario)
@@ -779,7 +831,7 @@ def test_filament_macros_do_not_home_a_paused_print(scenario):
     assert trace['verified']
     assert any('not homed' in e for e in trace['summary']['errors'])
     # PAUSE's lift is the last move: no homing, no travel.
-    assert trace['motion_commands'][-1]['end'][:3] == pytest.approx([192, 97, 40])
+    assert trace['motion_commands'][-1]['end'][:3] == pytest.approx([192, 97, 42])
 
 
 # The wipe spot, and clean_wipe_z in machine Z under idle()'s 3.2 mm tool gap.

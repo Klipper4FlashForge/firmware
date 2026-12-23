@@ -6,12 +6,54 @@ both printer models or through every real-world workflow.
 
 ## Unreleased
 
+Everything here is tested in simulators only, not yet on a printer, except
+the `G28` fix, which its author ran on a Creator 5 Pro.
+
+### Added
+
+- Power-loss recovery. After a power cut or a Klipper shutdown in the middle of
+  a print, the printer offers to carry on (`RECOVER_PRINT`). It heats, lifts,
+  homes X and Y, picks up the right head and stops above the last printed
+  point; you lower the nozzle until it touches the part, and the print goes on.
+  See [After a power cut](docs/power-loss.md).
+
 ### Changed
 
+- A head still heating at a tool change now heats up in its dock, not outside
+  it, so what it oozes stays there. `SELECT_TOOL` takes `MIN_TEMP=` for this.
+- Tool changes lift 2 mm (`[AFC] z_hop`) and pull back 0.4 mm of filament in
+  the dock (`[ff_toolchange] dock_retract`), returned over the print. Both were
+  off. Set either to 0 in `printer.cfg` to turn it off.
 - HelixScreen is updated to v1.2.0-beta.2-creator5 (upstream `main` as of
   2026-12-22, past 1.2.0-beta.2). The Filament panel is now upstream's, with
   its tool chooser; the panel organised by tool is gone. The tool-offset step
   in the setup wizard stays. A beta; not yet run on a printer.
+
+### Fixed
+
+- `RESTART` no longer hangs Klipper until the printer is switched off and on
+  ([#37](https://github.com/Klipper4FlashForge/firmware/issues/37)). A
+  `FIRMWARE_RESTART` after a config error could hang the same way; it now takes
+  up to 15 seconds longer instead.
+- `MCU 'eboard' shutdown: Timer too close` about a second after a tool change
+  ([#34](https://github.com/Klipper4FlashForge/firmware/issues/34)). Klipper
+  sent the lock motor's current change too late when it was busy reading the
+  next moves. It now sends it at once. The last steps of a dock move are also
+  sent before Klipper waits for the move, an idea from
+  [@nielssedat](https://github.com/nielssedat)'s
+  [#35](https://github.com/Klipper4FlashForge/firmware/pull/35).
+- `G28` with a head on the carriage after a power cycle no longer stops with
+  `Must home axis first`, 10 mm higher on every try. It docks the head, and
+  refuses to home Z if the head is still on. By
+  [@cph0x00](https://github.com/cph0x00) in
+  [#49](https://github.com/Klipper4FlashForge/firmware/pull/49).
+- A print no longer refuses to start because an unused head is out of the
+  machine: the mounted head is read from its own lock switch. Also
+  [#49](https://github.com/Klipper4FlashForge/firmware/pull/49).
+- Load, unload, purge and the nozzle clean no longer use the last spool's
+  temperature after the material was changed. By
+  [@mrjohnson1993](https://github.com/mrjohnson1993) in
+  [#51](https://github.com/Klipper4FlashForge/firmware/pull/51).
 
 ## v20261212 — 2026-12-12
 

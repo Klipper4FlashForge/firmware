@@ -26,7 +26,7 @@ no server is needed for playback or switching. Each selection resets playback
 and shows that scenario's movements, tool-pair timings, Z timeline and warnings.
 The URL fragment remembers the selection, so `replay.html#brush` opens the brush.
 
-All scenario definitions live in `scenarios.py`; `CURRENT_REPLAYS` selects the public list. Baselines, superseded speed experiments, and redundant brush variants remain test-only fixtures, excluded from the dropdown and `--list`. There are no
+All scenario definitions live in `scenarios.py`; `CURRENT_REPLAYS` selects the public list. Baselines and redundant brush variants remain test-only fixtures, excluded from the dropdown and `--list`. There are no
 individual scenario G-code files or replay pages. Runtime configs, G-code and
 logs are temporary; the shared `traces.json` retains each scene's input,
 configuration, logs, source hashes and trace. `selections.csv` exports the
@@ -50,9 +50,10 @@ nonzero.
 
 ## Current optimized movements
 
-The public replay uses the shorter dock approaches and optimized brush travel.
-The current simulator scenes use the optional gentle contact profile described
-below. Factory feeds remain available through hidden regression fixtures. The brush uses 200 mm/s for clear travel
+Every scene moves as the shipped configuration does: the simulator loads the
+`[ff_toolchange]` section of `ff-toolchange.cfg` and leaves everything it does
+not set to the module's defaults. `--contact-speed`, `--withdrawal-speed`,
+`--contact-accel` and `--overrides` change that for one run. The brush uses 200 mm/s for clear travel
 and 100 mm/s for rubber contact and crossing the clearance boundary.
 
 AFC returns are routed through the dock clearance corridor after applying the
@@ -183,20 +184,17 @@ simulation results; absolute real-printer timing remains uncalibrated.
 
 ### Gentle rubber contact and fast clear travel
 
-Gentle seating is the only dock motion; there is no factory trajectory to
-switch back to. The shipped contact span is 2.5 mm depth plus a 2.5 mm
-margin, D−5 to D, where D is each calibrated dock X; the public scenes keep
-their older 20 + 5 mm trial span and 70 mm/s contact speed. Geometry overlapping `x_safe` is rejected before any dock motion.
+Gentle seating is the only dock motion. The contact span is 2.5 mm depth plus
+a 2.5 mm margin, D−5 to D, where D is each calibrated dock X. Geometry
+overlapping `x_safe` is rejected before any dock motion.
 
-The public simulator trial uses `contact_speed: 70` mm/s; the shipped
-hardware default remains 20 mm/s. The approach uses normal acceleration and
-fast feed on the clear rail, slowing to the contact cap before D−25.
-Rubber travel uses normal acceleration until D−16.33. The configured
-`ease_distance: 5` is a minimum: the effective distance automatically grows
-to at least speed²/(2 × gentle acceleration), avoiding abrupt braking inside rubber.
-From there, **one move** to D keeps the contact speed cap and lowers
-acceleration to 150 mm/s². The final move enters at 70 mm/s and decelerates through 16.33 mm to zero. There is no pause or
-separate crawl. Lock/unlock follows the completed stop.
+The approach runs at the travel feed and acceleration on the clear rail and
+reaches D−5 at `contact_speed`, 20 mm/s. From there **one move** to D keeps
+that speed as its cap and brakes at `contact_accel`, 50 mm/s², to a stop.
+There is no pause or separate crawl. Lock/unlock follows the completed stop.
+`ease_distance: 5` is a minimum: the effective distance grows to at least
+speed²/(2 × gentle acceleration), so a higher contact speed brakes earlier
+rather than harder.
 
 Pickup runs both lock commands at the dock: the second one's
 `MANUAL_STEPPER` flushes the lookahead, so the app's 20 mm pullback between
@@ -218,10 +216,9 @@ planned velocity graph. Select 30 mm/s to inspect contact and seating, or
 withdrawal, whose speed is intentionally unrestricted by the nozzle-contact
 cap. Tests inspect planned contact speed and acceleration, seating as one
 move, endpoint stop, actuation order, carried versus empty exit, retries,
-parameter restoration, and contact geometry. A factory-profile control must
-fail the contact-speed check. All parameters are simulation trial settings;
-force limits and absolute real-printer timing remain uncalibrated.
-Nothing has been deployed.
+parameter restoration, and contact geometry. As a control, a 70 mm/s
+approach must fail the check of the 20 mm/s limit. Force limits and absolute
+real-printer timing remain uncalibrated.
 
 The timing table separates AFC completion, carriage return, and all scheduled
 lock-motor motion complete. Playback includes asynchronous motor tails, and
@@ -249,88 +246,22 @@ an explicit `--async-unlock 1 --unlock-duration 1` flag for regression coverage,
 but it is not an implementation for hardware and is excluded from the default
 replays' timing previews. Pickup locking still includes its second motor stage.
 
-### Apply and test on an already-modded printer
-
-Back up the loaded `ff-toolchange.cfg` and `ff_toolchange.py` first. For the
-25% gear-only change, merge the three `FF_MOTOR_*` macro sections and the
-`grab_macro`, `grab2_macro`, `release_macro` selections from this repository's
-`pkgs/klipper-config/payload/config/ff-toolchange.cfg` into the printer's
-loaded copy. Stock `printer.motor.cfg` does not need to be edited.
-
-To apply the movement changes as well, copy the updated
-`pkgs/klipper/payload/klipper/klippy/extras/ff_toolchange.py` to
-`/usr/data/anvil/klipper/klippy/extras/ff_toolchange.py` and merge the following
-into the existing `[ff_toolchange]` section of
-`/usr/data/anvil-data/config/ff-toolchange.cfg`. Those are this mod's standard
-paths; use the files loaded by your running Klipper installation if different.
-Keep the unit's dock and nozzle calibration in `printer.cfg`.
-
-```ini
-contact_depth: 20
-contact_margin: 5
-contact_speed: 70
-withdrawal_speed: 35
-contact_accel: 150
-ease_distance: 5
-grab_macro: FF_MOTOR_GRAB
-grab2_macro: FF_MOTOR_GRAB2
-release_macro: FF_MOTOR_RELEASE
-```
-
-The actual gentle braking span becomes 16.33 mm automatically. Check that
-this unit's `x_safe` corridor and rubber depth/margin match these settings.
-The declared support depth of about 50 mm is not used to release early.
-No MCU firmware change or async-unlock setting is needed.
-
-First verify the gear-only profile with the existing movement settings. Then
-enable the movement profile above and test a few supervised changes from a
-clear central position, checking full seating, lock engagement and sensor
-confirmation. Use the native mechanical selector for the first test:
-
-```gcode
-FIRMWARE_RESTART
-TOOLCHANGE_STATUS
-G28
-G90
-G1 Z20 F1500
-G1 X150 Y150 F6000
-SELECT_TOOL T=0
-SELECT_TOOL T=3
-SELECT_TOOL T=0
-TOOLCHANGE_STATUS
-```
-
-After those succeed, test AFC's `T0`, `T3`, `T0` from the same position with
-the normal tool mapping, then the remaining tools. Record several warm,
-loaded T0→T3 and T3→T0 changes, using the same temperature and starting
-position for comparison. Include AFC return completion when timing.
-The 25% acceleration increase is not a 25% time reduction: native planner
-estimates save about 0.09 s per swap, largely in unlock and the first lock;
-the second lock is mostly constant-speed motion.
-
-The brush is a separate macro edit: copy `AFC_BRUSH` and `_AFC_BRUSH_RETURN`
-from `pkgs/klipper-config/payload/config/ff-afc.cfg` if applying that work too.
-The toolchanger Python/config edit alone does not install the brush. Restore the backed-up files and restart
-Klipper to revert the trial.
-
 ## What is modeled
 
-### T0 to T3 trajectory comparison
+### Dock approach
 
 The approach to safe X / dock Y is one move when its entire straight segment
 stays at machine X≤`x_safe`, ending in a quarter arc of `corner_radius` into
 the dock lane. Starting outside that corridor retains the X-only retreat
 before moving Y.
 
-For the center-start fixture, the release approach changes from
-(150,150)→(250,150)→(250,20), a 230 mm path, to
-(150,150)→(250,20), about 164 mm. The dock-to-dock Y traverse, engagement
-staging, pullback and pickup retreat remain unchanged. The return-to-print
-path is now guarded through the corridor when the saved destination is outside it.
-The option defaults to false in the shipped extra and is enabled only in
-these simulator candidate scenes. It has not been enabled on a real printer.
+The arc keeps the head moving through the turn: it enters the dock lane at over
+400 mm/s, where a square corner slows it to under 40 mm/s. It does not shorten
+the change: over all 12 tool pairs the simulated swaps take 0.01–0.07 s longer
+than with `corner_radius: 0`. The return-to-print path goes through the
+corridor when the saved destination is outside it.
 
-The comparison also covers every directed tool pair, X280 outside starts,
+The tests also cover every directed tool pair, X280 outside starts,
 and a T3 offset making nominal X249.9 become machine X250.2. The hardware
 model rejects Y travel outside the configured dock corridor; deliberate bad
 shortcut tests must fail before their commands reach the planner. The dock

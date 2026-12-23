@@ -6,7 +6,6 @@ sys.path.insert(0, str(Path(sys.argv.pop(1)) / 'klippy'))
 import chelper
 import klippy
 import mcu
-import os
 
 # Our fork defaults to the printer's MIPS compiler. Compile identical helper
 # sources for this host; no firmware control behavior changes.
@@ -21,15 +20,7 @@ def desktop_mcu_version(self):
 
 mcu.MCU._get_mcu_version = desktop_mcu_version
 
-class DesktopOS:
-    def __getattr__(self, name):
-        return getattr(os, name)
-
-    def system(self, command):
-        # Printer.run() executes this native board wake-up on disconnect.
-        if command == 'cd /usr/prog/bin && ./wakeup_level':
-            return 0
-        raise RuntimeError(f'Unexpected board command in simulator: {command}')
-
-klippy.os = DesktopOS()
+# A firmware restart starts the level board through a native vendor tool, and
+# there is no board here.
+klippy.Printer._wake_level_board = lambda self: None
 klippy.main()

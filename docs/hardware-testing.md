@@ -149,3 +149,27 @@ lines had to stay cold and above Z50. That check went with the `test/` tree.
 So a renamed macro now breaks the print rather than the suite. If you rename or
 remove a macro, read `gcode/creator5-safe-moves.gcode` and
 `gcode/creator5-feature-test.gcode` before you ship it.
+
+---
+
+## RESTART, strings and power-loss recovery
+
+The simulators cover the software side of these. Only a printer can show the
+rest. Stay at the power switch.
+
+- [ ] **RESTART.** With the printer idle, run `RESTART`. Klipper is ready again
+      in under a minute, and `G28` and a tool change work afterwards. Repeat
+      after adding a line to `printer.cfg`, and after a config error that you
+      then mend.
+- [ ] **Timer too close.** Print a part with more than 100 tool changes. There
+      is no `Timer too close` in `printer.log`.
+- [ ] **Strings.** Print the same two-colour part with the defaults and with
+      `z_hop: 0`, `dock_retract: 0` and `dock_unretract: 0`. Compare strings,
+      and look for gaps or blobs where each colour starts.
+- [ ] **Does the bed hold its height?** Note the Z of a stopped print, switch
+      off for a minute, and measure whether the bed moved.
+- [ ] **Recovery, one head.** Switch off in the middle of a small print and
+      follow [After a power cut](power-loss.md). Check that the nozzle comes
+      free without lifting the part, and the layer it carries on from.
+- [ ] **Recovery, several heads.** The same with a head other than T0 mounted,
+      and once during a tool change.

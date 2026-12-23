@@ -115,7 +115,7 @@ Fixed in `ff-toolchange.cfg`: the sequence is now three macros, one per step, be
 `qa/static/test_g28_wrapper.py` renders all three bodies with Klipper's own Jinja delimiters and pins
 the order: Z homing is unreachable with a tool mounted, and the old silent sequence cannot come back.
 
-### Ein Makroname mit Ziffer ist nicht aufrufbar
+### A macro name with a digit cannot be called
 
 The first version called the steps `_FF_G28_DOCK` / `_FF_G28_Z_HOME`. On the machine that produced
 
@@ -163,7 +163,8 @@ unconditional after every restart — check `klippy_state` before reaching for t
 
 - A klippy shutdown needs `FIRMWARE_RESTART`; on this machine that is fine for the level
   board *only because* the post-run path runs `/usr/prog/bin/wakeup_level`. A host-only
-  `RESTART` does not, and leaves the level board gone.
+  `RESTART` neither resets the board nor runs that tool, so the board keeps running
+  (`pkgs/klipper/restart.patch`).
 - A failed `SAVE_CONFIG` no longer happens, so a calibration no longer costs a power cycle.
 - If Z is unreferenced and a tool is mounted, `G28` now stops with a message naming the tool
   instead of crawling 10 mm per attempt.

@@ -344,6 +344,13 @@ class FFPrint:
             return None
         return os.path.join(virtual_sdcard.sdcard_dirname, name)
 
+    def adopt(self, path):
+        """A job already prepared elsewhere (ff_recovery): nothing runs before
+        it, and the end macro after it does."""
+        self.filename, self.origin = path, 'recovery'
+        self.metadata = _parse_metadata(path)
+        self.active = True
+
     def _cmd_start(self, cmd, gcmd):
         path = self._resolve(gcmd, cmd)
         self.filename = path

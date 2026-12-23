@@ -293,10 +293,10 @@ PAUSE_SCENES = {
     'resume-from-below': ('Resume from the chute, below the print',
                           resumed(z=30, during=AT_CHUTE + '\nG1 Z10 F600')),
     'purge-in-pause': ('Purge in pause stays above the print',
-                       paused(z=30, during='', then='PURGE\nM400\nSIM_CHECK TOOL=0 Z=40')),
+                       paused(z=30, during='', then='PURGE\nM400\nSIM_CHECK TOOL=0 Z=42')),
     'clean-in-pause': ('Nozzle clean in pause stays above the print',
                        paused(z=30, during='',
-                              then='_FF_NOZZLE_CLEAN TOOLS=0 TEMP=220\nM400\nSIM_CHECK TOOL=0 Z=40')),
+                              then='_FF_NOZZLE_CLEAN TOOLS=0 TEMP=220\nM400\nSIM_CHECK TOOL=0 Z=42')),
     'jog-after-load': ('Straight jog after a load in pause',
                        paused(then='G1 X192 Y97 F6000\nM400\nSIM_CHECK TOOL=0 X=192 Y=97')),
     'jog-after-offset-load': ('Straight T3 jog after a load in pause',
@@ -316,6 +316,43 @@ SIM_REPORT
                           paused(during=AT_CHUTE,
                                  then='CANCEL_PRINT\nM400\nSIM_CHECK TOOL=-1')),
 }
+# A power cut in a print by T2, at a height that needs its frame, the print
+# offset and a babystep to come out right. `then` still ran after the record.
+# The dock guard covers RECOVER_PRINT. PURGE, after it, travels at X250 in the
+# tool's frame, which for T2 is 0.2 mm past the guard's line in any print.
+def cut(then='', above=0, end='RECOVER_PRINT_RESUME\nM400\nSIM_CHECK TOOL=2 X=192 Y=97 Z=30'):
+    then = f' THEN="{then}"' if then else ''
+    return f"""PREP
+SET_KINEMATIC_POSITION X=150 Y=150 Z=10
+M104 T2 S220
+T2
+SIM_JOB_Z Z=0.08
+SET_GCODE_OFFSET Z=0.05
+G90
+G1 X192 Y97 Z30 F12000
+M400
+SIM_BEGIN STATE=standby
+SIM_CUT ABOVE={above}{then}
+SIM_GUARD ENABLE=1
+RECOVER_PRINT
+SIM_GUARD ENABLE=0
+RECOVER_PRINT_MOVE Z=-5
+{end}
+SIM_REPORT
+"""
+
+
+for name, label, gcode in [
+        ('recover', 'Recover a print after a power cut', cut()),
+        ('recover-other-head', 'Recover from a cut just after a tool change',
+         cut('SELECT_TOOL T=1')),
+        ('recover-no-head', 'Recover from a cut in the middle of a tool change',
+         cut('TOOLCHANGE_PARK')),
+        ('recover-tall', 'Recover beside a finished object 25 mm taller',
+         cut('TOOLCHANGE_PARK', above=25)),
+        ('recover-discard', 'Give a recovery up over the part',
+         cut(end='RECOVER_PRINT_DISCARD\nM400\nSIM_CHECK TOOL=-1'))]:
+    PAUSE_SCENES[name] = (label, gcode)
 for name, (label, gcode) in PAUSE_SCENES.items():
     SCENARIOS[name] = {'label': label, 'gcode': gcode, 'settings': {},
                        'print_macros': True}
@@ -396,7 +433,3 @@ CURRENT_REPLAYS = (
 )
 for name, scene in SCENARIOS.items():
     scene['visible'] = name in CURRENT_REPLAYS
-    if scene['visible']:
-        scene['settings'] = dict(scene['settings'], contact_speed=70.,
-                                 withdrawal_speed=35., contact_accel=150.,
-                                 async_unlock=0, unlock_duration=None)

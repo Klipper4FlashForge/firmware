@@ -81,6 +81,11 @@ def _queue_gcode_request(self, value):
 GCodeRequestQueue.queue_gcode_request = _queue_gcode_request
 '''
 
+NO_FAN_HOLD = '''
+
+ExcludeObject._hold_while_skipping = lambda self, fan: None
+'''
+
 CONFIG = '''
 [mcu]
 serial: {work}/mcu.tty
@@ -183,6 +188,21 @@ def patch_clock(tree):
         'while ((unsigned long)ts.tv_nsec >= NSECS) {')
 
 
+def tolerate_late_steps(tree):
+    """Let the MCU take a step up to 100 ms late, as far as its Linux timers
+    may be. On a printer 1 ms late means a chip out of cycles; here it means a
+    busy host descheduled the MCU process, whatever klippy did. A command that
+    klippy sends too late still shuts the MCU down."""
+    stepper = os.path.join(tree, 'src', 'stepper.c')
+    with open(stepper) as f:
+        text = f.read()
+    if '-timer_from_us(100000)' in text:
+        return
+    assert text.count('-timer_from_us(1000)') == 1
+    with open(stepper, 'w') as f:
+        f.write(text.replace('-timer_from_us(1000)', '-timer_from_us(100000)'))
+
+
 def share_clock(tree):
     """Time klippy by the clock the linux MCU reads. A real host and MCU differ
     by parts per million; the two monotonic clocks of one machine need not (10%
@@ -201,7 +221,7 @@ def share_clock(tree):
                    cwd=klippy, check=True)
 
 
-def build():
+def build(hold_fans=True):
     """A copy of the pinned klippy with our extras, and its linux MCU."""
     base = os.path.join(ROOT, 'work', 'creator5-sim')
     version = re.search(r'^KLIPPER_VERSION="(\w+)"',
@@ -219,18 +239,29 @@ def build():
         shutil.copy(os.path.join(tree, 'test', 'configs', 'linuxprocess.config'),
                     os.path.join(tree, '.config'))
         patch_clock(tree)
+    # The files our patches change, in a tree that is reused between runs.
+    for name in ('klippy.py', 'toolhead.py'):
+        shutil.copy(os.path.join(src, 'klippy', name),
+                    os.path.join(tree, 'klippy', name))
     shutil.copytree(OVERLAY, os.path.join(tree, 'klippy'), dirs_exist_ok=True)
     share_clock(tree)
+    tolerate_late_steps(tree)
     # Harness-only: every fan change that goes on its way to the MCU.
     with open(os.path.join(tree, 'klippy', 'extras', 'output_pin.py'),
               'r+') as f:
         if FAN_COUNTER not in f.read():
             f.write(FAN_COUNTER)
+    if not hold_fans:
+        with open(os.path.join(tree, 'klippy', 'extras',
+                               'exclude_object.py'), 'a') as f:
+            f.write(NO_FAN_HOLD)
     # Harness-only, in the copy: how long the print-start parse itself takes.
     with open(os.path.join(tree, 'klippy', 'extras', 'ff_print.py'), 'a') as f:
         f.write(PARSE_TIMER)
     elf = os.path.join(tree, 'out', 'klipper.elf')
-    if not os.path.exists(elf):
+    stepper = os.path.join(tree, 'src', 'stepper.c')
+    if (not os.path.exists(elf)
+            or os.path.getmtime(elf) < os.path.getmtime(stepper)):
         for target in (['olddefconfig'], []):
             subprocess.run(['make', '-j8'] + target, cwd=tree, check=True,
                            stdout=subprocess.DEVNULL)
@@ -341,15 +372,20 @@ def main():
                         ' seconds in')
     p.add_argument('--fan-every', type=int, default=50,
                    help='with --cancel-after: a fan change every N moves')
+    p.add_argument('--no-fan-hold', action='store_true',
+                   help='control: with --cancel-after, send every fan change'
+                        ' of the cancelled object')
     p.add_argument('--gcode', help='print this file instead of a generated one')
     p.add_argument('--cpu', type=float, default=100 / SLOWDOWN,
                    help='klippy CPU quota, percent of one host core')
     p.add_argument('--watch', type=float, default=30,
-                   help='seconds to watch after the print is started')
+                   help='seconds to watch after the print is started; with'
+                        ' --cancel-after, the most to wait for the end of the'
+                        ' file')
     a = p.parse_args()
 
     os.makedirs(WORK, exist_ok=True)
-    tree, elf = build()
+    tree, elf = build(not a.no_fan_hold)
     name = 'print.gcode'
     if a.cancel_after is not None:
         make_object_gcode(os.path.join(WORK, name), 100000, a.fan_every)
@@ -412,9 +448,14 @@ def main():
                 cancel_at = None
             if info['state'] != 'ready':
                 shutdown = info['state_message']
+            if a.cancel_after is not None and cancel_at is None:
+                with open(log, errors='replace') as f:
+                    if 'Finished SD card print' in f.read():
+                        break
             time.sleep(.1)
         print('longest the reactor did not answer: %.2f s' % worst)
-        print('result: %s' % (shutdown or 'still ready after %.0f s' % a.watch))
+        print('result: %s' % (
+            shutdown or 'still ready after %.0f s' % (time.time() - start)))
     finally:
         if throttle:
             throttle.stop()
@@ -443,4 +484,5 @@ def main():
         sys.exit(1)
 
 
-main()
+if __name__ == "__main__":
+    main()

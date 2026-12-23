@@ -363,8 +363,8 @@ class FFToolchange:
         # back over the print (its restore_pos), dock_unretract of it is
         # given back. Less than the retract is deliberate: the slicer's own
         # extrusion fills the rest while moving, instead of a blob from a
-        # stationary prime. Both zero, as shipped, changes nothing. The
-        # Z-hop that went with these before AFC is AFC's own [AFC] z_hop.
+        # stationary prime. Both zero changes nothing. The lift that goes
+        # with these is AFC's own [AFC] z_hop.
         self.dock_retract = config.getfloat('dock_retract', 0., minval=0.)
         self.dock_retract_feed = config.getint(
             'dock_retract_feed', 1800, minval=1)
@@ -672,20 +672,27 @@ class FFToolchange:
 
         A job that somehow started in the first seconds keeps whatever it
         set itself; outside a job this only re-applies an idempotent frame.
+        A tool change does too: it moves in machine coordinates, with no frame.
         """
+        if self.changing:
+            return self.reactor.NEVER
         vd = self.printer.lookup_object('virtual_sdcard', None)
         if vd is not None and vd.get_status(eventtime)['is_active']:
             return self.reactor.NEVER
         self._restore_carriage_state()
         return self.reactor.NEVER
 
-
     def _run(self, script):
         self.gcode.run_script_from_command(script)
 
     def _wait_moves(self):
-        # Equivalent of the app's M400 before sampling sensors.
-        self.printer.lookup_object('toolhead').wait_moves()
+        # Equivalent of the app's M400 before sampling sensors. wait_moves
+        # leaves the steps of the last 50 ms to a timer that sends them 0.2 s
+        # before they are due; sent here, a host that is busy at that moment
+        # does not shut the MCU down with "Timer too close" at a dock.
+        toolhead = self.printer.lookup_object('toolhead')
+        toolhead.flush_step_generation()
+        toolhead.wait_moves()
 
     def _sleep(self, seconds):
         self.reactor.pause(self.reactor.monotonic() + seconds)
@@ -1131,8 +1138,12 @@ class FFToolchange:
         finally:
             self._run('RESTORE_GCODE_STATE NAME=_ff_dock_unretract')
 
-    def _grab(self, tool):
-        """Port of CommMgr::doGrabExtruderLatest @0x7a8190."""
+    def _grab(self, tool, min_temp=0.):
+        """Port of CommMgr::doGrabExtruderLatest @0x7a8190.
+
+        min_temp: heat the head to this before it is touched, so that what
+        a heating nozzle oozes stays in the dock, and the in-dock retract
+        finds the filament melted."""
         dock_x, dock_y = self._dock(tool)
         self._contact_exit(dock_x)
 
@@ -1144,6 +1155,9 @@ class FFToolchange:
             raise FFToolchangeError(
                 "T%d is not in its dock -- cannot pick it up "
                 "(firmware error E%04d)" % (tool, ERR_NOT_IN_DOCK_BASE + tool))
+        if min_temp > 0.:
+            self._run('TEMPERATURE_WAIT SENSOR=%s MINIMUM=%.1f'
+                      % (self._extruder_name(tool), min_temp))
 
         with self._snapshot_motion_state():
             self._run('SET_VELOCITY_LIMIT ACCEL=%d' % self.accel_move)
@@ -1336,7 +1350,7 @@ class FFToolchange:
 
     # ---------------- commands ----------------
 
-    def _toolchange(self, gcmd, tool):
+    def _toolchange(self, gcmd, tool, min_temp=0.):
         # No position is put back here. AFC saves the toolhead position
         # before every change it makes and restores it after, and a file's
         # own moves after a T<n> place the head anyway.
@@ -1356,7 +1370,7 @@ class FFToolchange:
                     self._release(current)
                 # _grab activates the extruder and applies the tool offsets,
                 # as the app does inside doGrabExtruderLatest.
-                self._grab(tool)
+                self._grab(tool, min_temp)
             else:
                 # Same tool re-selected: still re-activate and re-apply, so
                 # the first selection after a RESTART, or after an aborted
@@ -1676,7 +1690,8 @@ class FFToolchange:
             gcode_move.move_with_transform(position, speed)
 
     def cmd_SELECT_TOOL(self, gcmd):
-        self._toolchange(gcmd, self._tool_arg(gcmd))
+        self._toolchange(gcmd, self._tool_arg(gcmd),
+                         gcmd.get_float('MIN_TEMP', 0., minval=0.))
 
     cmd_UNSELECT_TOOL_help = "Dock the mounted tool; same as TOOLCHANGE_PARK"
 

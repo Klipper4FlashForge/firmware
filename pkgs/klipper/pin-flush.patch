@@ -1,0 +1,16 @@
+--- a/klippy/toolhead.py
++++ b/klippy/toolhead.py
+@@ -602,6 +602,13 @@
+         last_move = self.lookahead.get_last()
+         if last_move is None:
+             callback(self.get_last_move_time())
++            if self.special_queuing_state in ("NeedPrime", "Priming"):
++                # The toolhead is idle, so that time is BUFFER_TIME_START from
++                # now. Send what is due by then at once: the flush timer runs
++                # only when the reactor does, and virtual_sdcard reads the next
++                # two seconds of moves first, which on a slow host takes longer.
++                # The MCU shuts down with "Timer too close" on a late change.
++                self._advance_flush_time(self.print_time)
+             return
+         last_move.timing_callbacks.append(callback)
+     def note_mcu_movequeue_activity(self, mq_time, set_step_gen_time=False):

@@ -601,7 +601,7 @@ def test_the_afc_grab_waits_just_under_the_heads_target(tool, heater):
     cp = _parse("Creator5Pro")
     lines, _ = _render(cp, "_FF_AFC_SELECT", {"TOOL": str(tool)},
                        {heater: {"target": 245.0}})
-    assert lines == ["SELECT_TOOL T=%d" % tool,
+    assert lines == ["SELECT_TOOL T=%d MIN_TEMP=243.0" % tool,
                      "TEMPERATURE_WAIT SENSOR=%s MINIMUM=243.0" % heater]
 
 

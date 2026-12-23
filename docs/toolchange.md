@@ -340,25 +340,25 @@ We keep no commanded tool state, so `detected_tool*` always equals `tool*`:
 both are derived from the dock and grab sensors.
 
 No position is put back after a change: AFC saves the toolhead position
-before every change it drives and restores it after. Before that restore the
-head waits at the dock exit until it is within 2 °C of the target the file set
-(`_FF_AFC_SELECT`), so it never heats above the part; a head with no target
-does not wait.
+before every change it drives and restores it after. The new head stays in its
+dock until it is within 2 °C of the target the file set (`_FF_AFC_SELECT`), so
+what it oozes while heating stays there and not on the part; a head with no
+target does not wait.
 
-The trip back can be made gentler on the part, all off as shipped:
+Three settings keep the trip back from leaving strings. To change one, set it
+in `printer.cfg`:
 
-- `[AFC] z_hop` lifts the old head that far before it leaves the print for its
+- `[AFC] z_hop` (2 mm) lifts the old head that far before it leaves the print for its
   dock, and AFC brings the new head back at that height and lowers it only
   over the target.
-- `[ff_toolchange] dock_retract` pulls that much filament back while the new
+- `[ff_toolchange] dock_retract` (0.4 mm) pulls that much filament back while the new
   head is still seated in its dock, before it is drawn out, so a hot nozzle
   does not drag an ooze string. A head below the minimum extrusion temperature
   is not retracted, and nothing is retracted for a change AFC will not move
   back from (a `SELECT_TOOL` outside a print, for example).
-- `dock_unretract` pushes back at most that much once AFC has put the head
-  back over the print. Setting it below the retract is deliberate: the
-  slicer's own extrusion supplies the rest while moving, instead of a blob from
-  a stationary prime.
+- `dock_unretract` (0.4 mm) pushes back at most that much once AFC has put the
+  head back over the print. If that leaves a blob, set it lower: the slicer's
+  own extrusion then supplies the rest while moving.
 
 Feeds are `dock_retract_feed` and `dock_unretract_feed`. Upstream's other commands
 (`INITIALIZE_TOOLCHANGER`, `SET_TOOL_TEMPERATURE`, `VERIFY_TOOL_DETECTED`,
