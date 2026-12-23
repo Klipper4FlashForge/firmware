@@ -6,8 +6,9 @@
 # MCU has executed that line: the file position alone runs ahead of the nozzle
 # by everything still queued. The record is one small file, replaced every
 # `interval` seconds by a thread, because an fsync can hold the reactor for
-# longer than Klipper's timers allow. It goes when the job ends or another
-# starts.
+# longer than Klipper's timers allow. A new layer is recorded at once: it soon
+# covers the last point, and the nozzle would then touch one layer higher than
+# that point was printed. The record goes when the job ends or another starts.
 #
 # RECOVERING. The nozzle may be frozen into the part, X and Y are unknown, and
 # Z cannot be homed: that needs a clear bed. The record's Z is not trusted
@@ -32,6 +33,8 @@ import threading
 FINISHED_STATES = ('complete', 'cancelled', 'error')
 MOVE_COMMANDS = ('G0', 'G1', 'G2', 'G3')
 SAMPLE_TIME = 1.
+# Extruding this far above or below the last sample is a new layer.
+LAYER_CHANGE = .05
 SCHEMA = 1
 
 
@@ -142,8 +145,12 @@ class FFRecovery:
         self.file = RecordFile(config.get('path'))
 
         self.wanted = False         # sample the next extruding line
-        self.sampled = []           # [print time or None, record], oldest first
+        # [print time or None, record, is a new layer], oldest first
+        self.sampled = []
         self.executed = None        # the newest record the MCU has finished
+        self.urgent = False         # it is a new layer: write it now
+        self.layer_z = 0.           # the height of the last sample, and
+        self.top = 0.               # the highest one printed, as gcode_move's
         self.written_at = 0.
         self.tracking = False       # a job is printing and is being recorded
         self.resuming = False       # the job about to print is the recovered one
@@ -192,8 +199,8 @@ class FFRecovery:
     def _watch(self, handler):
         def move(gcmd):
             handler(gcmd)
-            if self.wanted:
-                self._sample(gcmd)
+            if self.tracking and not self.stopped:
+                self._moved(gcmd)
         return move
 
     def _ready(self):
@@ -206,12 +213,19 @@ class FFRecovery:
             self.reactor.register_callback(
                 self._offer, self.reactor.monotonic() + 10.)
 
-    def _sample(self, gcmd):
-        """After a move: is this a point the print can carry on from?"""
+    def _moved(self, gcmd):
         params = gcmd.get_command_parameters()
         if (not self.vsd.is_cmd_from_sd() or 'E' not in params
                 or not ('X' in params or 'Y' in params)):
             return
+        z = self.move.last_position[2]
+        self.top = max(self.top, z)
+        new_layer = abs(z - self.layer_z) > LAYER_CHANGE
+        if self.wanted or new_layer:
+            self._sample(gcmd, z, new_layer)
+
+    def _sample(self, gcmd, z, new_layer):
+        """After an extruding move: can the print carry on from here?"""
         afc, changer = self._object('AFC'), self._object('ff_toolchange')
         if (getattr(afc, 'in_toolchange', False)
                 or getattr(changer, 'changing', False)):
@@ -223,8 +237,9 @@ class FFRecovery:
                               self.vsd.get_file_position(),
                               gcmd.get_commandline()):
             return
-        self.wanted = False
-        sample = [None, self._describe(gcmd.get_commandline(), objects)]
+        self.wanted, self.layer_z = False, z
+        sample = [None, self._describe(gcmd.get_commandline(), objects),
+                  new_layer]
         self.sampled.append(sample)
 
         def finished(print_time):
@@ -250,6 +265,8 @@ class FFRecovery:
             'line': line,
             'position': self.vsd.get_file_position(),
             'machine': list(self.toolhead.get_position()),
+            # How far the part stands above this point.
+            'above': self.top - self.move.last_position[2],
             'gcode': {
                 'absolute_coord': self.move.absolute_coord,
                 'absolute_extrude': self.move.absolute_extrude,
@@ -304,7 +321,8 @@ class FFRecovery:
             self._collect(eventtime)
             self.wanted = state == 'printing'
             if (self.executed is not None
-                    and eventtime >= self.written_at + self.interval):
+                    and (self.urgent or
+                         eventtime >= self.written_at + self.interval)):
                 self._write(eventtime)
         return self.reactor.monotonic() + SAMPLE_TIME
 
@@ -312,11 +330,12 @@ class FFRecovery:
         now = self.mcu.estimated_print_time(eventtime)
         while self.sampled and self.sampled[0][0] is not None \
                 and self.sampled[0][0] <= now:
-            self.executed = self.sampled.pop(0)[1]
+            _, self.executed, new_layer = self.sampled.pop(0)
+            self.urgent = self.urgent or new_layer
 
     def _write(self, eventtime):
         record, self.executed = self.executed, None
-        self.written_at = eventtime
+        self.written_at, self.urgent = eventtime, False
         try:
             stat = os.stat(record['path'])
         except OSError:
@@ -327,7 +346,8 @@ class FFRecovery:
     def _forget(self):
         self.wanted = self.touching = False
         self.sampled, self.executed, self.record = [], None, None
-        self.written_at = 0.
+        self.written_at = self.layer_z = self.top = 0.
+        self.urgent = False
         self.file.clear()
 
     def _shutdown(self):
@@ -402,6 +422,11 @@ class FFRecovery:
             self._run('TEMPERATURE_WAIT SENSOR=%s MINIMUM=%.1f'
                       % (heater, target - 2.))
 
+    def _clearance(self, record):
+        """From the last point to `lift` above everything printed: with
+        objects printed one by one, a finished one may be the taller."""
+        return record['above'] + self.lift
+
     def _raise(self, height, speed=5.):
         top = self.toolhead.get_status(
             self.reactor.monotonic())['axis_maximum'][2]
@@ -435,7 +460,7 @@ class FFRecovery:
         # Only so that Z can move up, and homing X/Y does not lift again.
         self._run('SET_KINEMATIC_POSITION Z=%.6f SET_HOMED=Z'
                   % record['machine'][2])
-        self._raise(self.lift)
+        self._raise(self._clearance(record))
         if nozzle is not None and nozzle in targets:
             self._heat(nozzle, min(self.touch_temp, targets[nozzle]), False)
         self._run('G28 X Y')
@@ -520,7 +545,7 @@ class FFRecovery:
         self._run('SET_KINEMATIC_POSITION Z=%.6f SET_HOMED=Z'
                   % record['machine'][2])
         self.touching = False
-        self._raise(self.hover)
+        self._raise(self._clearance(record))
         self._load_paused(gcmd, record)
         target = record['heaters'].get(record['extruder'], 0.)
         if self._object('gcode_macro ' + self.purge_macro):
@@ -558,6 +583,7 @@ class FFRecovery:
                                       'extruder3']):
                 self._run('SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=t%d'
                           ' VALUE=%.1f' % (i, record['heaters'].get(name, 0.)))
+        self.top = record['gcode']['last_position'][2] + record['above']
         self.resuming = True
 
     def _restore_settings(self, record):
@@ -579,6 +605,9 @@ class FFRecovery:
             raise gcmd.error("A print is running. CANCEL_PRINT ends it")
         self._close_prompt()
         touching = self.touching
+        if touching:
+            self._raise(self._clearance(self.record))
+            self.move.reset_last_position()
         self._forget()
         if touching and self._object('gcode_macro ' + self.cancel_macro):
             self._run(self.cancel_macro)

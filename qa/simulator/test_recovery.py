@@ -30,18 +30,20 @@ def verdicts():
         capture_output=True, text=True, timeout=300)
     lines = [line.split(': ', 1) for line in result.stdout.splitlines()
              if ': ok' in line or ': FAILED' in line]
-    assert len(lines) == 4, result.stdout + result.stderr
+    assert len(lines) == 5, result.stdout + result.stderr
     return dict(lines)
 
 
-@pytest.mark.parametrize('case', ['cut', 'shutdown', 'macro', 'cancelled'])
+@pytest.mark.parametrize('case', ['cut', 'shutdown', 'macro', 'layers', 'cancelled'])
 def test_a_killed_print_carries_on_from_its_record(verdicts, case):
     assert verdicts[case].startswith('ok'), verdicts[case]
 
 
-@pytest.mark.parametrize('scene, grabs', [
-    ('recover', []), ('recover-other-head', [2]), ('recover-no-head', [2])])
-def test_the_toolchanger_returns_to_the_point_it_stopped_at(scene, grabs):
+@pytest.mark.parametrize('scene, grabs, above', [
+    ('recover', [], 0), ('recover-other-head', [2], 0),
+    ('recover-no-head', [2], 0), ('recover-tall', [2], 25)])
+def test_the_toolchanger_returns_to_the_point_it_stopped_at(scene, grabs,
+                                                            above):
     trace = run(scene, scenario=scene)
     assert trace['summary']['errors'] == []
     assert trace['dock_warnings'] == []
@@ -54,15 +56,16 @@ def test_the_toolchanger_returns_to_the_point_it_stopped_at(scene, grabs):
             and e['action'] == 'GRAB'] == grabs
 
     moves = trace['motion_commands']
-    lifted = STOPPED_AT[2] + LIFT
+    lifted = STOPPED_AT[2] + above + LIFT
     first = next(i for i, m in enumerate(moves)
                  if m['end'][2] == pytest.approx(lifted))
     assert moves[-1]['end'][:3] == pytest.approx(STOPPED_AT)
     for move in moves[first:]:
         if move['start'][:2] == pytest.approx(move['end'][:2]):
             continue
-        # Travel is above the part; the last 5 mm belong to the owner.
-        assert move['end'][2] >= STOPPED_AT[2] + 5 - 1e-6, move
+        # Travel clears everything printed, also on the way to and from the
+        # chute after the touch.
+        assert move['end'][2] >= lifted - 1e-6, move
 
 
 def test_the_toolchanger_docks_the_head_when_the_owner_gives_up():

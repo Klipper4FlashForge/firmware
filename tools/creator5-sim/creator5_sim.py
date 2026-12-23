@@ -627,9 +627,12 @@ class Creator5Sim:
 
     def cmd_CUT(self, gcmd):
         """The power goes here in a print, with the head SIM_CUT finds mounted;
-        THEN= is what still ran after the last record. Klipper is left as a
-        start finds it: nothing homed, no frame, no offsets, nothing hot."""
+        THEN= is what still ran after the last record, ABOVE= how much higher
+        a finished object stands. Klipper is left as a start finds it: nothing
+        homed, no frame, no offsets, nothing hot."""
         recovery = self.printer.lookup_object('ff_recovery')
+        recovery.top = (self.printer.lookup_object('gcode_move').last_position[2]
+                        + gcmd.get_float('ABOVE', 0.))
         vsd = self.printer.lookup_object('virtual_sdcard')
         line = 'G1 X1 E1'
         path = Path(vsd.sdcard_dirname) / 'job.gcode'

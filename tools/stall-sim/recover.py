@@ -7,6 +7,8 @@ print with [ff_recovery] against a real-time MCU.
     cut         SIGKILL while printing, start again, recover, print to the end
     shutdown    an emergency stop (M112) and FIRMWARE_RESTART instead
     macro       the same as cut, in a file that prints through a macro
+    layers      the same as cut, recording nothing but the first line and
+                every new layer
     cancelled   control: a cancelled print leaves nothing to recover
 
 The cases run side by side, all of them by default. Every one prints what it
@@ -127,7 +129,10 @@ def gcode(macro):
 class Printer(restart.Printer):
     def configure(self):
         with open(self.path('printer.cfg'), 'w') as f:
-            f.write(CONFIG.replace('{work}', self.work))
+            config = CONFIG.replace('{work}', self.work)
+            if self.work.endswith('layers'):
+                config = config.replace('interval: 2', 'interval: 600')
+            f.write(config)
         with open(self.path('job.gcode'), 'w') as f:
             f.write(gcode(self.work.endswith('macro')))
         self.record = self.path('recovery/print.json')
@@ -191,7 +196,8 @@ def play(case, tree, elf):
         p.wait('ready', 0, 30)
         p.gcode('SDCARD_PRINT_FILE FILENAME=job.gcode')
         p.until('a record', lambda: os.path.exists(p.record))
-        time.sleep(3)
+        # More than two layers, for 'layers'.
+        time.sleep(9 if case == 'layers' else 3)
         if case == 'cancelled':
             p.gcode('CANCEL_PRINT')
             time.sleep(3)
@@ -266,7 +272,7 @@ def play(case, tree, elf):
         p.close()
 
 
-CASES = ['cut', 'shutdown', 'macro', 'cancelled']
+CASES = ['cut', 'shutdown', 'macro', 'layers', 'cancelled']
 
 
 def main():

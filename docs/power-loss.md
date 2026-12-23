@@ -12,7 +12,7 @@ Leave the part on the bed. If it has come loose, start the print again instead.
    offers to carry on. Choose **Carry on**, or run `RECOVER_PRINT` in the
    console.
 2. The bed heats, then the nozzle, which may be stuck to the part. The nozzle
-   lifts 10 mm, X and Y home, and the right head is picked up. It stops about
+   lifts 10 mm above the tallest printed part, X and Y home, and the right head is picked up. It stops about
    5 mm above the last printed point.
 3. Wipe any filament off the nozzle. It is at 150 °C.
 4. Lower the nozzle with the buttons, 1 mm and then 0.1 mm at a time, until it
@@ -41,8 +41,8 @@ Starting another print also forgets the old one.
 
 ## Turn it off
 
-The printer writes a small record, usually under 10 KB, every 5 seconds while
-it prints. To stop that, add this to the end of `printer.cfg`:
+The printer writes a small record, usually under 10 KB, every 5 seconds and
+at every new layer while it prints. To stop that, add this to the end of `printer.cfg`:
 
 ```ini
 [ff_recovery]

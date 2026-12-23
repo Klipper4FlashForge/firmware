@@ -320,7 +320,7 @@ SIM_REPORT
 # offset and a babystep to come out right. `then` still ran after the record.
 # The dock guard covers RECOVER_PRINT. PURGE, after it, travels at X250 in the
 # tool's frame, which for T2 is 0.2 mm past the guard's line in any print.
-def cut(then='', end='RECOVER_PRINT_RESUME\nM400\nSIM_CHECK TOOL=2 X=192 Y=97 Z=30'):
+def cut(then='', above=0, end='RECOVER_PRINT_RESUME\nM400\nSIM_CHECK TOOL=2 X=192 Y=97 Z=30'):
     then = f' THEN="{then}"' if then else ''
     return f"""PREP
 SET_KINEMATIC_POSITION X=150 Y=150 Z=10
@@ -332,7 +332,7 @@ G90
 G1 X192 Y97 Z30 F12000
 M400
 SIM_BEGIN STATE=standby
-SIM_CUT{then}
+SIM_CUT ABOVE={above}{then}
 SIM_GUARD ENABLE=1
 RECOVER_PRINT
 SIM_GUARD ENABLE=0
@@ -348,6 +348,8 @@ for name, label, gcode in [
          cut('SELECT_TOOL T=1')),
         ('recover-no-head', 'Recover from a cut in the middle of a tool change',
          cut('TOOLCHANGE_PARK')),
+        ('recover-tall', 'Recover beside a finished object 25 mm taller',
+         cut('TOOLCHANGE_PARK', above=25)),
         ('recover-discard', 'Give a recovery up over the part',
          cut(end='RECOVER_PRINT_DISCARD\nM400\nSIM_CHECK TOOL=-1'))]:
     PAUSE_SCENES[name] = (label, gcode)
