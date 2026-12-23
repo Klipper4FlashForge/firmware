@@ -68,7 +68,7 @@ class Creator5Sim:
         self.phase = 'setup'
         self.begin = None
         self.gcode = self.printer.lookup_object('gcode')
-        for name in ['LOCK', 'LOAD', 'UNLOAD', 'BEGIN', 'CHECK', 'REPORT', 'RAW_MOVE', 'GUARD']:
+        for name in ['LOCK', 'LOAD', 'UNLOAD', 'BEGIN', 'CHECK', 'REPORT', 'RAW_MOVE', 'GUARD', 'CUT', 'JOB_Z']:
             self.gcode.register_command('SIM_' + name, getattr(self, 'cmd_' + name))
         self.gcode.register_output_handler(self.output_message)
         process = self.gcode._process_commands
@@ -261,12 +261,12 @@ class Creator5Sim:
         for name in ['grab', 'release']:
             original = getattr(self.tc, '_' + name)
 
-            def phase(tool, original=original, name=name):
+            def phase(tool, *args, original=original, name=name):
                 previous = self.phase
                 self.phase = f'{name} T{tool}'
                 self.event('phase', label=self.phase)
                 try:
-                    return original(tool)
+                    return original(tool, *args)
                 finally:
                     self.event('phase_end', label=self.phase)
                     self.phase = previous
@@ -616,6 +616,40 @@ class Creator5Sim:
     def output_message(self, message):
         if message.startswith('!!'):
             self.errors.append(message)
+
+    def cmd_JOB_Z(self, gcmd):
+        """A print offset, without the station calibration it comes from."""
+        self.tc.job_z = gcmd.get_float('Z')
+        self.tc._reset_gcode_position()
+
+    def cmd_CUT(self, gcmd):
+        """The power goes here in a print, with the head SIM_CUT finds mounted;
+        THEN= is what still ran after the last record. Klipper is left as a
+        start finds it: nothing homed, no frame, no offsets, nothing hot."""
+        recovery = self.printer.lookup_object('ff_recovery')
+        vsd = self.printer.lookup_object('virtual_sdcard')
+        line = 'G1 X1 E1'
+        path = Path(vsd.sdcard_dirname) / 'job.gcode'
+        path.write_text(line + '\nM400\n')
+        vsd._load_file(gcmd, 'job.gcode')
+        vsd.next_file_position = len(line) + 1
+        self.toolhead.wait_moves()
+        record = recovery._describe(line, {})
+        stat = path.stat()
+        record['file'] = [stat.st_size, stat.st_mtime]
+        recovery.record = json.loads(json.dumps(record))
+        vsd._reset_file()
+        if gcmd.get('THEN', None):
+            self.tc._run(gcmd.get('THEN'))
+        self.toolhead.wait_moves()
+        self.tc._run('TURN_OFF_HEATERS')
+        self.tc.job_z = 0.
+        self.tc._set_tool_frame(None)
+        gcode_move = self.printer.lookup_object('gcode_move')
+        gcode_move.homing_position = [0.] * 4
+        gcode_move.base_position = [0.] * 4
+        self.toolhead.get_kinematics().clear_homing_state('xyz')
+        self.event('power_cut')
 
     def cmd_REPORT(self, gcmd):
         self.report()

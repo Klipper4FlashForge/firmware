@@ -6,6 +6,31 @@ both printer models or through every real-world workflow.
 
 ## Unreleased
 
+Everything here is tested in simulators only, not yet on a printer.
+
+### Added
+
+- Power-loss recovery. After a power cut or a Klipper shutdown in the middle of
+  a print, the printer offers to carry on (`RECOVER_PRINT`). It heats, lifts,
+  homes X and Y, picks up the right head and stops above the last printed
+  point; you lower the nozzle until it touches the part, and the print goes on.
+  See [After a power cut](docs/power-loss.md).
+
+### Changed
+
+- A head still heating at a tool change now heats up in its dock, not outside
+  it, so what it oozes stays there. `SELECT_TOOL` takes `MIN_TEMP=` for this.
+- Tool changes lift 2 mm (`[AFC] z_hop`) and pull back 0.4 mm of filament in
+  the dock (`[ff_toolchange] dock_retract`), returned over the print. Both were
+  off. Set either to 0 in `printer.cfg` to turn it off.
+
+### Fixed
+
+- `RESTART` no longer hangs Klipper until the printer is switched off and on
+  ([#37](https://github.com/Klipper4FlashForge/firmware/issues/37)). A
+  `FIRMWARE_RESTART` after a config error could hang the same way; it now takes
+  up to 15 seconds longer instead.
+
 ## v20261212 — 2026-12-12
 
 ### Added

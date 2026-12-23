@@ -89,7 +89,7 @@ takes all of them at once.
 | **Sending prints from FlashForge's own software** — FlashPrint, FlashForge Studio, Orca's FlashForge printer profile | You upload through Mainsail in a browser, or from OrcaSlicer's Klipper/Moonraker target |
 | **The mobile app, and remote control through FlashForge's cloud** | Mainsail, from anything on your network. Reaching it from outside your home becomes your job to set up, and nobody else's to secure |
 | **The printer's own touchscreen interface** | HelixScreen, on the same screen. It is a different interface, not a reskin |
-| **Power-loss recovery** | A print interrupted by a power cut is lost |
+| **Power-loss recovery** | [Reforge has its own](power-loss.md), not yet tried on a real printer. You set the nozzle height by hand |
 | **Timelapse** | Gone |
 | **The filament drying box** | It has its own controller that only the FlashForge app spoke to. Nothing drives it after the flash |
 | **Automatic spool swap when filament runs out** | The print pauses at the tool that ran out, and waits for you |

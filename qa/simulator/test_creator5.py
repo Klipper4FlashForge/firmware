@@ -90,13 +90,16 @@ def test_faster_retreat_reduces_planned_time_without_changing_return():
     assert [c['position'] for c in baseline['checks']] == [c['position'] for c in faster['checks']]
 
 
-def test_cold_head_waits_at_dock_exit_before_return():
+def test_cold_head_heats_in_its_dock_before_the_carriage_takes_it():
     trace = run('cold', '--temperature', '25', scenario='heating')
     waits = [event for event in trace['events']
              if event['kind'] == 'wait' and event['reason'].startswith('heating')]
     assert waits and sum(event['duration'] for event in waits) > 50
+    assert all(wait['mounted'] is None for wait in waits)
     for wait in waits:
         preceding = [m for m in trace['moves'] if m['time'] < wait['start']]
+        if not preceding:  # the first pickup, from where the scene starts
+            continue
         move = preceding[-1]
         length = (move['start_v'] + move['cruise_v']) * move['accel_t'] / 2
         length += move['cruise_v'] * move['cruise_t']
@@ -755,11 +758,12 @@ def moves_from(trace, point):
     return moves[first:]
 
 
-# PAUSE lifts the head 10 mm over the print; nothing in the pause may undo it.
+# PAUSE lifts the head 10 mm over the print and AFC its z_hop, 2 mm; nothing in
+# the pause may undo it.
 # A job stopped by M25 has no such lift and stays at its own height.
 @pytest.mark.parametrize('scenario, held', [
-    ('purge-in-pause', [192, 97, 40]),
-    ('clean-in-pause', [192, 97, 40]),
+    ('purge-in-pause', [192, 97, 42]),
+    ('clean-in-pause', [192, 97, 42]),
     ('purge-in-sd-pause', [192, 97, 30])])
 def test_purging_in_a_pause_never_lowers_the_head(scenario, held):
     trace = run('purge', scenario=scenario)
@@ -779,7 +783,7 @@ def test_filament_macros_do_not_home_a_paused_print(scenario):
     assert trace['verified']
     assert any('not homed' in e for e in trace['summary']['errors'])
     # PAUSE's lift is the last move: no homing, no travel.
-    assert trace['motion_commands'][-1]['end'][:3] == pytest.approx([192, 97, 40])
+    assert trace['motion_commands'][-1]['end'][:3] == pytest.approx([192, 97, 42])
 
 
 # The wipe spot, and clean_wipe_z in machine Z under idle()'s 3.2 mm tool gap.

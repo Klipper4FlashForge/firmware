@@ -48,7 +48,8 @@ PRINT_MACROS = {
     'ff-filament.cfg': ['_FF_FILAMENT', '_FF_FILAMENT_PREP', '_FF_FILAMENT_TRAVEL',
                         '_FF_FILAMENT_FINISH', 'LOAD_FILAMENT', 'UNLOAD_FILAMENT', '_FF_NOZZLE_WIPE', 'PURGE'],
     'ff-print-macros.cfg': ['PAUSE', 'RESUME', 'CANCEL_PRINT', 'END_PRINT', '_FF_JOB',
-                            '_FF_NOZZLE_CLEAN'],
+                            '_FF_NOZZLE_CLEAN', '_FF_RECOVERY_PURGE',
+                            '_FF_RECOVERY_CANCEL'],
     # Homing with a head on the carriage docks it first.
     'ff-toolchange.cfg': ['G28'],
 }
@@ -159,7 +160,8 @@ withdrawal_speed: {args.withdrawal_speed}
 contact_accel: {args.contact_accel}
 ''')
     if args.print_macros:
-        lines.append('[fan_generic chamber_fan]\npin: gpio100\n' + shipped_macros())
+        lines.append('[fan_generic chamber_fan]\npin: gpio100\n' + shipped_macros()
+                     + f'\n[ff_recovery]\npath: {output / "recovery"}')
     else:
         for name in ['LOAD', 'UNLOAD']:
             lines.append(f'[gcode_macro {name}_FILAMENT]\ngcode:\n    SIM_{name} TOOL={{params.TOOL}}')
