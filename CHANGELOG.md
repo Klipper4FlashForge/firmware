@@ -24,6 +24,10 @@ the `G28` fix, which its author ran on a Creator 5 Pro.
 - Tool changes lift 2 mm (`[AFC] z_hop`) and pull back 0.4 mm of filament in
   the dock (`[ff_toolchange] dock_retract`), returned over the print. Both were
   off. Set either to 0 in `printer.cfg` to turn it off.
+- HelixScreen is updated to v1.2.0-beta.2-creator5 (upstream `main` as of
+  2026-12-22, past 1.2.0-beta.2). The Filament panel is now upstream's, with
+  its tool chooser; the panel organised by tool is gone. The tool-offset step
+  in the setup wizard stays. A beta; not yet run on a printer.
 
 ### Fixed
 
