@@ -174,7 +174,9 @@ def lenient_mcu(tree):
     keeps the check, since lateness is what it measures."""
     source = os.path.join(run.WORK, 'lenient-mcu')
     elf = os.path.join(source, 'out', 'klipper.elf')
-    if not os.path.exists(elf):
+    stepper = os.path.join(tree, 'src', 'stepper.c')
+    if (not os.path.exists(elf)
+            or os.path.getmtime(elf) < os.path.getmtime(stepper)):
         shutil.rmtree(source, ignore_errors=True)
         shutil.copytree(tree, source, symlinks=True,
                         ignore=shutil.ignore_patterns('out', '__pycache__'))

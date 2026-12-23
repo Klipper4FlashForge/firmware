@@ -433,7 +433,3 @@ CURRENT_REPLAYS = (
 )
 for name, scene in SCENARIOS.items():
     scene['visible'] = name in CURRENT_REPLAYS
-    if scene['visible']:
-        scene['settings'] = dict(scene['settings'], contact_speed=70.,
-                                 withdrawal_speed=35., contact_accel=150.,
-                                 async_unlock=0, unlock_duration=None)

@@ -154,10 +154,6 @@ moonraker_host: http://127.0.0.1
 moonraker_port: {port}
 [delayed_gcode _FF_AFC_PREP]
 initial_duration: 0
-[ff_toolchange]
-contact_speed: {args.contact_speed}
-withdrawal_speed: {args.withdrawal_speed}
-contact_accel: {args.contact_accel}
 ''')
     if args.print_macros:
         lines.append('[fan_generic chamber_fan]\npin: gpio100\n' + shipped_macros()
@@ -169,10 +165,14 @@ contact_accel: {args.contact_accel}
     # vendor resonance commands absent from the desktop fixture.
     native_motor = configparser.RawConfigParser(strict=False)
     native_motor.read(ROOT / 'pkgs/klipper-config/payload/config/ff-toolchange.cfg')
+    # Everything the printer sets, and the module's own defaults for the rest:
+    # only an explicit command line setting moves differently.
     lines.append('[ff_toolchange]')
-    for option, action in [('grab_macro', 'GRAB'), ('grab2_macro', 'GRAB2'), ('release_macro', 'RELEASE')]:
-        macro = native_motor.get('ff_toolchange', option)
-        lines.append(f'{option}: {macro}')
+    motion = dict(native_motor.items('ff_toolchange'))
+    motion.update({option: getattr(args, option) for option in
+                   ('contact_speed', 'withdrawal_speed', 'contact_accel')
+                   if getattr(args, option) is not None})
+    lines.extend(f'{option}: {value}' for option, value in motion.items())
     for action in ['GRAB', 'GRAB2', 'RELEASE']:
         option = {'GRAB': 'grab_macro', 'GRAB2': 'grab2_macro', 'RELEASE': 'release_macro'}[action]
         macro = native_motor.get('ff_toolchange', option)
@@ -195,8 +195,8 @@ contact_accel: {args.contact_accel}
 
 
 DEFAULTS = dict(sensor_delay=.05, lock_time=None, heating_rate=3., temperature=220.,
-                fail_grab=-1, fail_unlock=False, contact_speed=20.,
-                withdrawal_speed=20., contact_accel=50., async_unlock=0, unlock_duration=None, fail_seat=-1)
+                fail_grab=-1, fail_unlock=False, contact_speed=None,
+                withdrawal_speed=None, contact_accel=None, async_unlock=0, unlock_duration=None, fail_seat=-1)
 
 
 def run_one(name, args, klipper, port):

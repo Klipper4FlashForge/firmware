@@ -48,12 +48,24 @@ def test_the_simulation_catches_a_reactor_blocked_past_a_clock_wrap():
     assert 'Resetting prediction variance' in result.stdout
 
 
+def cancel_object(*options):
+    result = simulate('--cancel-after', '15', '--watch', '150', *options)
+    queued = int(result.stdout.split(
+        'fan updates queued after the cancel: ')[1].split()[0])
+    return result, queued
+
+
 def test_cancelling_an_object_does_not_flood_the_mcu_with_its_fan_changes():
-    result = simulate('--cancel-after', '15', '--watch', '45')
+    result, queued = cancel_object()
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'file read to the end: yes' in result.stdout, result.stdout
     # The shutdown this prevents is intermittent; the flood behind it is not.
-    queued = int(result.stdout.split(
-        'fan updates queued after the cancel: ')[1].split()[0])
     assert queued < 10, result.stdout
+
+
+def test_the_simulation_counts_the_flood_of_an_unheld_fan():
+    """The control: the count above is of fan changes that would be sent."""
+    result, queued = cancel_object('--no-fan-hold')
+
+    assert queued > 100, result.stdout + result.stderr
