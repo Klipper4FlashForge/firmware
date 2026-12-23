@@ -1,0 +1,40 @@
+--- a/klippy/klippy.py
++++ b/klippy/klippy.py
+@@ -4,7 +4,7 @@
+ # Copyright (C) 2016-2024  Kevin O'Connor <kevin@koconnor.net>
+ #
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+-import sys, os, gc, optparse, logging, time, collections, importlib
++import subprocess, sys, os, gc, optparse, logging, time, collections, importlib
+ import util, reactor, queuelogger, msgproto
+ import gcode, configfile, pins, mcu, toolhead, webhooks
+ 
+@@ -192,12 +192,25 @@
+             if run_result == 'firmware_restart':
+                 self.send_event("klippy:firmware_restart")
+             self.send_event("klippy:disconnect")
+-            #os.system("cmd_mcu write_firmware /usr/prog/libmcu-bare.bin")
+-            os.system("cd /usr/prog/bin && ./wakeup_level")
+-            #os.system("cmd_mcu bootup")
++            if run_result == 'firmware_restart':
++                self._wake_level_board()
+         except:
+             logging.exception("Unhandled exception during post run")
+         return run_result
++    # After a reset the level board waits in its bootloader, and this vendor
++    # tool starts it: it reads /dev/ttyS7 until the bootloader's "Ready", with
++    # no timeout of its own. A board that was not reset never sends that, which
++    # is every RESTART, and a FIRMWARE_RESTART with no MCU connected to reset.
++    LEVEL_BOARD_WAKEUP = "/usr/prog/bin/wakeup_level"
++    LEVEL_BOARD_TIMEOUT = 15.
++    def _wake_level_board(self):
++        try:
++            subprocess.call([self.LEVEL_BOARD_WAKEUP],
++                            timeout=self.LEVEL_BOARD_TIMEOUT)
++        except subprocess.TimeoutExpired:
++            logging.warning("Level board sent no bootloader banner in %.0fs,"
++                            " assuming it is already running",
++                            self.LEVEL_BOARD_TIMEOUT)
+     def set_rollover_info(self, name, info, log=True):
+         if log:
+             logging.info(info)

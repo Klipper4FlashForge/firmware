@@ -11,6 +11,15 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / 'work/creator5-sim'
 
 
+def apply_patch(tree, patch):
+    """Patch a tree that is reused between runs, once."""
+    command = ['patch', '-p1', '--force', '--silent', f'--input={patch}']
+    applied = subprocess.run([*command, '--reverse', '--dry-run'], cwd=tree,
+                             stdout=subprocess.DEVNULL).returncode == 0
+    if not applied:
+        subprocess.run([*command, '--forward'], cwd=tree, check=True)
+
+
 def prepare():
     versions = dict(re.findall(r'^(\w+)="([^"]*)"',
                                (ROOT / 'versions.env').read_text(), re.M))
@@ -29,6 +38,7 @@ def prepare():
                 tar.extractall(WORK, filter='data')
         trees[prefix] = tree
     klipper = trees['KLIPPER']
+    apply_patch(klipper, ROOT / 'pkgs/klipper/restart.patch')
     extras = klipper / 'klippy/extras'
     for source in (ROOT / 'pkgs/klipper/payload/klipper/klippy/extras').glob('*.py'):
         shutil.copy2(source, extras / source.name)
