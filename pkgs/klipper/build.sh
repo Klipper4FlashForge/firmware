@@ -34,11 +34,14 @@ _top="klipper-$KLIPPER_VERSION"
     "klipper: no klippy/chelper/__init__.py in $(basename "$KLIPPER_TGZ")"
 
 # restart.patch keeps klippy from waiting for ever on the level board after a
-# restart that did not reset it. --forward: an already patched tree is an error,
-# because it means the source was not a fresh unpack of the pin.
-patch -p1 --forward --directory="$PKG_WORK/src/$_top" \
-    < "$PKG_DIR/restart.patch" \
-    || pkg_die "restart.patch does not apply to klipper $KLIPPER_VERSION -- rebase it against the new pin"
+# restart that did not reset it. pin-flush.patch sends a pin change made with
+# the toolhead idle before the file's next moves are read. --forward: an already
+# patched tree is an error, because it means the source was not a fresh unpack
+# of the pin.
+for _p in "$PKG_DIR"/*.patch; do
+    patch -p1 --forward --directory="$PKG_WORK/src/$_top" < "$_p" \
+        || pkg_die "$(basename "$_p") does not apply to klipper $KLIPPER_VERSION -- rebase it against the new pin"
+done
 
 # THE LINK LINE IS KLIPPER'S OWN. Every flag below is copied from COMPILE_ARGS
 # in klippy/chelper/__init__.py -- what the printer would use if it could

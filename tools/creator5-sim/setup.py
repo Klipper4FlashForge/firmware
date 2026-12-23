@@ -38,7 +38,8 @@ def prepare():
                 tar.extractall(WORK, filter='data')
         trees[prefix] = tree
     klipper = trees['KLIPPER']
-    apply_patch(klipper, ROOT / 'pkgs/klipper/restart.patch')
+    for patch in sorted((ROOT / 'pkgs/klipper').glob('*.patch')):
+        apply_patch(klipper, patch)
     extras = klipper / 'klippy/extras'
     for source in (ROOT / 'pkgs/klipper/payload/klipper/klippy/extras').glob('*.py'):
         shutil.copy2(source, extras / source.name)

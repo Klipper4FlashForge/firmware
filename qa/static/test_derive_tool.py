@@ -167,3 +167,22 @@ def test_ready_hook_reports_unknown_state_as_not_ready(tc, monkeypatch):
     monkeypatch.setattr(obj, "_current_tool_or_none",
                         lambda eventtime=None: (None, "boom"))
     assert obj._restore_carriage_state() is False
+
+
+def test_the_late_look_leaves_a_tool_change_alone(tc, monkeypatch):
+    """The change moves in machine coordinates; a frame would shift the dock."""
+    module, obj, state = tc
+    state["docks"][1], state["grabs"][1] = False, True
+    frames = []
+    monkeypatch.setattr(obj, "_set_tool_frame", frames.append)
+    monkeypatch.setattr(obj, "_arm_runout", lambda tool, reset: None)
+    obj.printer = type("P", (), {"lookup_object": lambda *a: None})()
+    obj.reactor = type("R", (), {"NEVER": 9e99})()
+
+    obj.changing = True
+    obj._late_carriage_state(0.)
+    assert frames == []
+
+    obj.changing = False
+    obj._late_carriage_state(0.)
+    assert frames == [1]

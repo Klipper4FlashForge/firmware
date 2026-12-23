@@ -219,6 +219,10 @@ def build():
         shutil.copy(os.path.join(tree, 'test', 'configs', 'linuxprocess.config'),
                     os.path.join(tree, '.config'))
         patch_clock(tree)
+    # The files our patches change, in a tree that is reused between runs.
+    for name in ('klippy.py', 'toolhead.py'):
+        shutil.copy(os.path.join(src, 'klippy', name),
+                    os.path.join(tree, 'klippy', name))
     shutil.copytree(OVERLAY, os.path.join(tree, 'klippy'), dirs_exist_ok=True)
     share_clock(tree)
     # Harness-only: every fan change that goes on its way to the MCU.

@@ -29,6 +29,9 @@ class Clock:
         self.sim.delay(delay, 'sensor wait')
         return self.monotonic()
 
+    def register_timer(self, callback, waketime=None):
+        """The late look at the switches: here they read true from the start."""
+
 
 class Creator5Sim:
     def __init__(self, config):

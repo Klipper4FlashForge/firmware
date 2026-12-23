@@ -161,6 +161,8 @@ rest. Stay at the power switch.
       in under a minute, and `G28` and a tool change work afterwards. Repeat
       after adding a line to `printer.cfg`, and after a config error that you
       then mend.
+- [ ] **Timer too close.** Print a part with more than 100 tool changes. There
+      is no `Timer too close` in `printer.log`.
 - [ ] **Strings.** Print the same two-colour part with the defaults and with
       `z_hop: 0`, `dock_retract: 0` and `dock_unretract: 0`. Compare strings,
       and look for gaps or blobs where each colour starts.

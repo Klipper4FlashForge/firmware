@@ -51,7 +51,7 @@ PRINT_MACROS = {
                             '_FF_NOZZLE_CLEAN', '_FF_RECOVERY_PURGE',
                             '_FF_RECOVERY_CANCEL'],
     # Homing with a head on the carriage docks it first.
-    'ff-toolchange.cfg': ['G28'],
+    'ff-toolchange.cfg': ['G28', '_FF_DOCK_BEFORE_Z', '_FF_HOME_Z_EMPTY'],
 }
 
 

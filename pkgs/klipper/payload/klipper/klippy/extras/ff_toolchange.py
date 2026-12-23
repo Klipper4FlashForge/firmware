@@ -672,20 +672,27 @@ class FFToolchange:
 
         A job that somehow started in the first seconds keeps whatever it
         set itself; outside a job this only re-applies an idempotent frame.
+        A tool change does too: it moves in machine coordinates, with no frame.
         """
+        if self.changing:
+            return self.reactor.NEVER
         vd = self.printer.lookup_object('virtual_sdcard', None)
         if vd is not None and vd.get_status(eventtime)['is_active']:
             return self.reactor.NEVER
         self._restore_carriage_state()
         return self.reactor.NEVER
 
-
     def _run(self, script):
         self.gcode.run_script_from_command(script)
 
     def _wait_moves(self):
-        # Equivalent of the app's M400 before sampling sensors.
-        self.printer.lookup_object('toolhead').wait_moves()
+        # Equivalent of the app's M400 before sampling sensors. wait_moves
+        # leaves the steps of the last 50 ms to a timer that sends them 0.2 s
+        # before they are due; sent here, a host that is busy at that moment
+        # does not shut the MCU down with "Timer too close" at a dock.
+        toolhead = self.printer.lookup_object('toolhead')
+        toolhead.flush_step_generation()
+        toolhead.wait_moves()
 
     def _sleep(self, seconds):
         self.reactor.pause(self.reactor.monotonic() + seconds)
