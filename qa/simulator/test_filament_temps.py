@@ -49,8 +49,9 @@ def test_load_unload_and_purge_use_the_lane_material():
         ('unload', 'UNLOAD_FILAMENT' + KEEP),
         ('purge', purge),
         ('asked', purge + ' PURGE_TEMP=235'),
-        ('explicit', 'AFC_SET_SPOOL_TEMP LANE=e1 EXTRUDER_TEMP=245\n' + purge),
-    ]) == dict(load=270, unload=270, purge=240, asked=235, explicit=245)
+        # No spool is linked, so this is what the last one left behind.
+        ('leftover', 'AFC_SET_SPOOL_TEMP LANE=e1 EXTRUDER_TEMP=245\n' + purge),
+    ]) == dict(load=270, unload=270, purge=240, asked=235, leftover=240)
 
 
 def test_variant_names_heat_like_their_base_material():
