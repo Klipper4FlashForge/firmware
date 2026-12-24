@@ -43,6 +43,17 @@ for _p in "$PKG_DIR"/*.patch; do
         || pkg_die "$(basename "$_p") does not apply to klipper $KLIPPER_VERSION -- rebase it against the new pin"
 done
 
+# VFA_MODE picks one of two experimental fine-wave corrections; unset is the
+# ordinary firmware. They live in vfa/, out of the glob above, because each is
+# an alternative to the other.
+case "${VFA_MODE:-}" in
+    '') ;;
+    noflash|flash)
+        patch -p1 --forward --directory="$PKG_WORK/src/$_top" < "$PKG_DIR/vfa/$VFA_MODE.patch" \
+            || pkg_die "vfa/$VFA_MODE.patch does not apply to klipper $KLIPPER_VERSION -- rebase it against the new pin" ;;
+    *)  pkg_die "VFA_MODE='$VFA_MODE' -- it is noflash, flash or unset" ;;
+esac
+
 # THE LINK LINE IS KLIPPER'S OWN. Every flag below is copied from COMPILE_ARGS
 # in klippy/chelper/__init__.py -- what the printer would use if it could
 # compile, which it cannot: the stock rootfs has no cc, which is why klippy's

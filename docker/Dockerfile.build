@@ -40,6 +40,10 @@
 # IT IS NEEDED EARLIER THAN NUMPY, which is the part that surprises: meson-python
 # is self-hosting (backend-path = ['.']), so pkg_buildpython runs meson and
 # ninja just to install the backend itself.
+#
+# gcc-arm-none-eabi builds the mainboard's firmware for VFA_MODE=flash
+# (bin/build-mainboard.sh). It is the one compiler here whose output runs on
+# neither this machine nor the printer's own processor.
 FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -52,6 +56,7 @@ RUN echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries \
       squashfs-tools qemu-user-static docker.io shellcheck \
       gcc g++ libc6-dev zlib1g-dev pkg-config perl \
       libssl-dev ninja-build \
+      gcc-arm-none-eabi libnewlib-arm-none-eabi \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src

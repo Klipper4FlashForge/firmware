@@ -15,7 +15,9 @@ import argparse, json, os, re, shutil, signal, socket, subprocess, sys
 import threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-WORK = os.path.join(ROOT, 'work', 'stall-sim')
+# The same choice of tree as tools/creator5-sim/setup.py.
+VFA = os.environ.get('VFA_MODE') and '-' + os.environ['VFA_MODE'] or ''
+WORK = os.path.join(ROOT, 'work', 'stall-sim' + VFA)
 OVERLAY = os.path.join(ROOT, 'pkgs', 'klipper', 'payload', 'klipper', 'klippy')
 # Host over printer on real move lines: tools/gcode-bench/bench_throughput.py
 # here, against the figure in docs/notes/52-exclude-object-stall.md.
@@ -223,7 +225,7 @@ def share_clock(tree):
 
 def build(hold_fans=True):
     """A copy of the pinned klippy with our extras, and its linux MCU."""
-    base = os.path.join(ROOT, 'work', 'creator5-sim')
+    base = os.path.join(ROOT, 'work', 'creator5-sim' + VFA)
     version = re.search(r'^KLIPPER_VERSION="(\w+)"',
                         open(os.path.join(ROOT, 'versions.env')).read(), re.M)[1]
     src = os.path.join(base, 'klipper-' + version)

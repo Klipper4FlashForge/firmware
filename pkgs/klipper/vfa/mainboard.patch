@@ -1,0 +1,1015 @@
+diff --git a/src/c5_mainboardgd.c b/src/c5_mainboardgd.c
+index 1a0113eb..11d12da9 100644
+--- a/src/c5_mainboardgd.c
++++ b/src/c5_mainboardgd.c
+@@ -453,3 +453,104 @@ command_mclib_set_vfa_delay(uint32_t *args)
+ }
+ DECL_COMMAND(command_mclib_set_vfa_delay,
+              "mclib_set_vfa_delay oid=%c delay=%u");
++
++// Active damping and cancelling of the frame's waves. value: bits of a float.
++void
++command_mclib_set_absorb(uint32_t *args)
++{
++    struct c5_mclib_motor *motor = lookup_motor(args[0]);
++    irqstatus_t flag = irq_save();
++    c5_mclib_absorb_param(motor, args[1], args[2]);
++    irq_restore(flag);
++}
++DECL_COMMAND(command_mclib_set_absorb,
++             "mclib_set_absorb oid=%c index=%c value=%u");
++
++void
++command_mclib_set_absorb_line(uint32_t *args)
++{
++    float value[4];
++    memcpy(value, &args[1], sizeof(value));
++    for (uint_fast8_t i = 0; i < 4; i++)
++        if (!(value[i] > -10.0f && value[i] < 10.0f))
++            return;
++    irqstatus_t flag = irq_save();
++    c5_mclib_absorb_line(args[0], value);
++    irq_restore(flag);
++}
++DECL_COMMAND(command_mclib_set_absorb_line,
++             "mclib_set_absorb_line line=%c v0=%u v1=%u v2=%u v3=%u");
++
++// Where a motor stands, in its cycles from C5_ABSORB_START, and the angle
++// within the cycle (bits of a float, rad)
++void
++command_mclib_query_absorb(uint32_t *args)
++{
++    struct c5_mclib_motor *motor = lookup_motor(args[0]);
++    uint32_t bits;
++    irqstatus_t flag = irq_save();
++    float angle = motor->command_angle;
++    int32_t cycle = motor->absorb.cycle;
++    irq_restore(flag);
++    memcpy(&bits, &angle, sizeof(bits));
++    sendf("mclib_absorb oid=%c cycle=%i angle=%u", args[0], cycle, bits);
++}
++DECL_COMMAND(command_mclib_query_absorb, "mclib_query_absorb oid=%c");
++
++// What the motors saw of a wall, for the host's calibration: one block of
++// C5_ABSORB_BLOCK periods in messages of at most 64 bytes, one per task run
++static struct task_wake absorb_wake;
++static const struct c5_mclib_absorb_record *volatile absorb_record;
++static volatile uint32_t absorb_clock;
++
++void
++c5_mclib_absorb_ready(const struct c5_mclib_absorb_record *record)
++{
++    absorb_clock = timer_read_time() - (c5_mainboardgd_motor_time()
++                                        - record->clock)
++        * CLOCKS_PER_MOTOR_TICK;
++    absorb_record = record;
++    sched_wake_task(&absorb_wake);
++}
++
++void
++c5_mclib_absorb_task(void)
++{
++    static const struct c5_mclib_absorb_record *sending;
++    static uint8_t next;
++    if (!sched_check_wake(&absorb_wake))
++        return;
++    const struct c5_mclib_absorb_record *r = absorb_record;
++    if (r != sending) {
++        sending = r;
++        next = 0;
++    }
++    if (!r)
++        return;
++    uint32_t v[8], clock = absorb_clock;
++    if (next < 2) {
++        const float part[2][4] = {
++            { r->cycle[next], r->speed[next], r->seen[next],
++              r->quadrature[next] }, { r->holding[next] } };
++        memcpy(v, part, sizeof(v));
++        sendf("mclib_absorb_head clock=%u motor=%c cycle=%u speed=%u seen=%u"
++              " quadrature=%u holding=%u",
++              clock, next, v[0], v[1], v[2], v[3], v[4]);
++    } else if (r->lines >> (next - 2) & 1u) {
++        memcpy(v, r->current[next - 2], 16);
++        memcpy(&v[4], r->swing[next - 2], 16);
++        sendf("mclib_absorb_record clock=%u line=%c c0=%u c1=%u c2=%u c3=%u"
++              " s0=%u s1=%u s2=%u s3=%u", clock, next - 2,
++              v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++    }
++    if (++next < C5_ABSORB_LINES + 2) {
++        sched_wake_task(&absorb_wake);
++        return;
++    }
++    irqstatus_t flag = irq_save();
++    if (absorb_record == r)
++        absorb_record = NULL;
++    irq_restore(flag);
++    sending = NULL;
++}
++DECL_TASK(c5_mclib_absorb_task);
+diff --git a/src/c5_mclib.c b/src/c5_mclib.c
+index 854591b3..bb34aeda 100644
+--- a/src/c5_mclib.c
++++ b/src/c5_mclib.c
+@@ -1188,6 +1188,767 @@ leave_fast_mode(struct c5_mclib_motor *m)
+     m->q_pi.integral = vq;
+ }
+ 
++// ---- Absorber (see c5_mclib.h) ----
++
++// Steady speed: the commanded speed, low-passed twice, changes by less than
++// this (rad/s electrical per filter time) for ABSORB_WAIT periods; then the
++// absorber fades in, and out again much faster
++#define ABSORB_SPEED_LP 0.03f
++#define ABSORB_CHANGE 25.0f
++#define ABSORB_LEAN_SPEED 300.0f
++#define ABSORB_LEAN_LP 2.5e-3f
++#define ABSORB_HEAT 2.5e-4f     // per control period: 0.2 s
++#define ABSORB_DEAD_SLOPE 8.0f   // 1/A: full above 60 mA
++#define ABSORB_WAIT 600u
++#define ABSORB_FADE_IN 1.25e-3f
++#define ABSORB_FADE_OUT 2e-2f
++// From a current command to the current (s): one time constant of its loop
++#ifndef ABSORB_LEAD
++#define ABSORB_LEAD 1.4e-4f
++#endif
++// An axis or motor slower than this (rad/s electrical) stands still
++#define LINE_STILL 8.0f
++// Periods at full strength before anything is recorded: accelerating shakes too
++#define LINE_WAIT 2000u
++
++// The lines are too many for one update: each pass over them is spread over
++// this many periods of both motors, on what they saw in the pass before, for
++// the middle of the pass after
++#define LINE_PERIODS 4u
++#define LINE_SLOTS (2u * LINE_PERIODS)
++#define LINE_PASS (LINE_PERIODS * CONTROL_PERIOD)
++#define LINE_AHEAD ((1.5f * LINE_PERIODS - 0.5f) * CONTROL_PERIOD)
++#define LINE_BEHIND (0.5f * (LINE_PERIODS - 1u) * CONTROL_PERIOD)
++
++struct complex_float { float re, im; };
++
++C5_FAST static inline struct complex_float
++cf(float re, float im)
++{
++    struct complex_float r = { re, im };
++    return r;
++}
++
++C5_FAST static inline struct complex_float
++cf_mul(struct complex_float a, struct complex_float b)
++{
++    return cf(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re);
++}
++
++C5_FAST static inline struct complex_float
++cf_add(struct complex_float a, struct complex_float b)
++{
++    return cf(a.re + b.re, a.im + b.im);
++}
++
++C5_FAST static inline struct complex_float
++cf_scale(struct complex_float a, float b)
++{
++    return cf(a.re * b, a.im * b);
++}
++
++C5_FAST static inline struct complex_float
++cf_inverse(struct complex_float a)
++{
++    float n = 1.0f / (a.re * a.re + a.im * a.im + 1e-12f);
++    return cf(a.re * n, -a.im * n);
++}
++
++// What the lines follow: teeth of motor 0's pulley, idler teeth (X), teeth of
++// motor 1's pulley, and either motor's electrical angle; n / 50 per
++// electrical cycle for these
++enum { LINE_TOOTH_A, LINE_TOOTH_X, LINE_TOOTH_B, LINE_MOTOR_A, LINE_MOTOR_B };
++static const struct { uint8_t source; uint16_t n; } line_table[C5_ABSORB_LINES] = {
++    { LINE_TOOTH_A, 1 }, { LINE_TOOTH_A, 2 }, { LINE_TOOTH_A, 3 },
++    { LINE_TOOTH_X, 1 }, { LINE_TOOTH_X, 2 }, { LINE_TOOTH_X, 3 },
++    { LINE_TOOTH_B, 1 }, { LINE_TOOTH_B, 2 }, { LINE_TOOTH_B, 3 },
++    { LINE_MOTOR_A, 49 }, { LINE_MOTOR_A, 50 }, { LINE_MOTOR_A, 51 },
++    { LINE_MOTOR_A, 99 }, { LINE_MOTOR_A, 100 }, { LINE_MOTOR_A, 101 },
++    { LINE_MOTOR_A, 150 }, { LINE_MOTOR_A, 199 }, { LINE_MOTOR_A, 200 },
++    { LINE_MOTOR_A, 201 }, { LINE_MOTOR_A, 300 }, { LINE_MOTOR_A, 400 },
++    { LINE_MOTOR_B, 49 }, { LINE_MOTOR_B, 50 }, { LINE_MOTOR_B, 51 },
++    { LINE_MOTOR_B, 99 }, { LINE_MOTOR_B, 100 }, { LINE_MOTOR_B, 101 },
++    { LINE_MOTOR_B, 150 }, { LINE_MOTOR_B, 199 }, { LINE_MOTOR_B, 200 },
++    { LINE_MOTOR_B, 201 }, { LINE_MOTOR_B, 300 }, { LINE_MOTOR_B, 400 },
++};
++struct line {
++    // Length errors of the belts 0 and 1 (rad), or a motor's ripple torque
++    // (first, A)
++    struct complex_float size[2];
++    // From there to the motors' currents at this speed
++    struct complex_float drive[2][2];
++    struct complex_float only[2]; // a length error without the cam force
++    float speed;
++    uint8_t active;
++};
++static struct {
++    struct line line[C5_ABSORB_LINES];
++    uint8_t next, running;
++    uint16_t settled;
++    float trail[2];              // rotors behind their commands, cycles
++    float lean[2];               // belts at the pulleys, and which side the
++                                 // teeth lean on, cycles
++    // The free length of a belt swings like a string when the teeth hit its
++    // note, which its length sets. answer: to a pull of 1 at every tooth,
++    // turning with the teeth; shorter: what that takes from the belt, at one
++    // and two waves per tooth
++    struct span {
++        struct complex_float answer, end, keep, shorter[2];
++        float length, late, angle, ahead;
++        int16_t cycle;
++        int8_t way;              // of the teeth, +1 or -1
++    } span[C5_ABSORB_SPANS];
++    float behind;                // toolhead behind its command along X
++    // Summed over the periods of a pass, in belt direction
++    float torque[2], seen[2], quadrature[2];
++    // What a pass works on: averages of these, and the patterns' turns
++    struct {
++        float torque[2], speed[2], base[5];
++    } at;
++    float command[2];            // turns of the motors
++    // What it makes, value and change per second: currents for the motors,
++    // and the way the rotors go (cycles)
++    struct line_sum { float current[2][2], shift[2][2]; } sum, use;
++    uint8_t period, recording;
++    float current[2];            // for the motors, belt direction
++} lines;
++
++void
++c5_mclib_absorb_param(struct c5_mclib_motor *m, uint8_t index, uint32_t bits)
++{
++    struct c5_mclib_absorb *s = &m->absorb;
++    float value;
++    memcpy(&value, &bits, sizeof(value));
++    if (index >= C5_ABSORB_PARAMS || m->axis >= 2u
++        || !(value > -1e9f && value < 1e9f))
++        return;
++    s->p[index] = value;
++    s->on = s->p[C5_ABSORB_ENABLE] > 0.0f;
++    s->primed = 0u;
++    s->current = 0.0f;
++}
++
++void
++c5_mclib_absorb_line(uint8_t line, const float value[4])
++{
++    if (line < C5_ABSORB_LINES)
++        memcpy(lines.line[line].size, value, sizeof(lines.line[line].size));
++    else if (line < C5_ABSORB_LINES + C5_ABSORB_SPANS)
++        memcpy(lines.span[line - C5_ABSORB_LINES].shorter, value,
++               sizeof(lines.span[0].shorter));
++}
++
++static struct c5_mclib_motor *absorb_pair[2];
++
++// How stiff the motor is at w (rad/s), damper included: A per rad
++C5_FAST static struct complex_float
++motor_stiffness(const struct c5_mclib_motor *m, float w)
++{
++    const float *p = m->absorb.p;
++    float hold = m->active_current, lp = p[C5_ABSORB_LOWPASS];
++    struct complex_float high = cf_inverse(cf(p[C5_ABSORB_HIGHPASS], w));
++    struct complex_float d = cf_scale(cf_mul(high, cf_inverse(cf(lp, w))),
++                                      -w * w * lp);
++    float g = p[C5_ABSORB_GIVE] * hold;
++    d = cf_mul(d, cf(p[C5_ABSORB_DAMPING] - g * high.re, -g * high.im));
++    // The damper's current is late, and the current loop takes a while to put
++    // back what the back-EMF of a swing drives
++    float sine, cosine;
++    sine_cosine(reduce_angle(w * (ABSORB_LEAD + 0.5f * CONTROL_PERIOD)),
++                &sine, &cosine);
++    d = cf_mul(d, cf(cosine, -sine));
++    float l = m->inductance, loop = m->pi_kp_base / l;
++    struct complex_float emf = cf_scale(
++        cf_inverse(cf_mul(cf(m->resistance, w * l), cf(loop, w))),
++        -w * w * m->motor_constant);
++    return cf(hold - w * w / p[C5_ABSORB_ROTOR_GAIN] + d.re + emf.re,
++              d.im + emf.im);
++}
++
++C5_FAST static float
++line_speed(uint_fast8_t i, const float belt[2])
++{
++    const float *p = absorb_pair[0]->absorb.p;
++    float turn = (float)line_table[i].n / p[C5_ABSORB_CYCLES];
++    uint8_t source = line_table[i].source;
++    if (source >= LINE_MOTOR_A)
++        return turn * absorb_pair[source - LINE_MOTOR_A]->absorb.speed2;
++    float b = source == LINE_TOOTH_A ? belt[0]
++        : source == LINE_TOOTH_B ? belt[1] : 0.5f * (belt[0] + belt[1]);
++    return turn * p[C5_ABSORB_TEETH] * b;
++}
++
++// What friction holds the rotors back by. A motor's ripple follows its rotor
++C5_FAST static void
++lines_trail(void)
++{
++    const float *p = absorb_pair[0]->absorb.p;
++    float belt[2], load[2], sign[2];
++    for (uint_fast8_t k = 0; k < 2u; k++) {
++        sign[k] = absorb_pair[k]->absorb.p[C5_ABSORB_SIGN];
++        belt[k] = absorb_pair[k]->absorb.speed2 * sign[k];
++    }
++    for (uint_fast8_t k = 0; k < 2u; k++) {
++        float moves = 0.5f * (belt[0] + (k ? -belt[1] : belt[1]));
++        load[k] = clip_upper_lower(moves / LINE_STILL, -1.0f, 1.0f)
++            * p[C5_ABSORB_FRICTION_X + k];
++    }
++    for (uint_fast8_t k = 0; k < 2u; k++) {
++        float torque = load[0] + (k ? -load[1] : load[1])
++            + p[C5_ABSORB_DRAG] * belt[k];
++        lines.trail[k] = -sign[k] * torque
++            / (absorb_pair[k]->active_current * ANGLE_TAU);
++        lines.lean[k] = sign[k] * lines.trail[k] + 0.5f * p[C5_ABSORB_FLANK]
++            * clip_upper_lower(belt[k] / LINE_STILL, -1.0f, 1.0f);
++    }
++    lines.behind = 0.5f * (sign[0] * lines.trail[0] + sign[1] * lines.trail[1])
++        - load[0] * p[C5_ABSORB_STRETCH_X] * (1.0f / ANGLE_TAU);
++}
++
++// How a line works at this speed. One line per pass, in motor 0's update
++C5_FAST static void
++line_setup(uint_fast8_t i)
++{
++    struct line *l = &lines.line[i];
++    const float *p = absorb_pair[0]->absorb.p;
++    float belt[2];
++    for (uint_fast8_t k = 0; k < 2u; k++)
++        belt[k] = absorb_pair[k]->absorb.speed2
++            * absorb_pair[k]->absorb.p[C5_ABSORB_SIGN];
++    uint8_t source = line_table[i].source, tooth = source <= LINE_TOOTH_B;
++    float w = line_speed(i, belt), size = __builtin_fabsf(w);
++    l->active = size > LINE_STILL && size < 2500.0f
++        // nothing to cancel, nothing to find out
++        && (tooth || p[C5_ABSORB_RECORD] > 0.0f
++            || l->size[0].re != 0.0f || l->size[0].im != 0.0f);
++    if (!l->active)
++        return;
++    float sine, cosine;
++    sine_cosine(reduce_angle(w * ABSORB_LEAD), &sine, &cosine);
++    struct complex_float ahead = cf(cosine, sine), stiff[2];
++    l->speed = w;
++    if (!tooth) {
++        uint_fast8_t k = source - LINE_MOTOR_A;
++        l->drive[k][k] = cf_scale(ahead, -1.0f);
++        return;
++    }
++    for (uint_fast8_t k = 0; k < 2u; k++)
++        stiff[k] = motor_stiffness(absorb_pair[k], w);
++    // Teeth climbing in or out also push along the belt: tension times the
++    // slope of their length error, on the rotor (pulley) or toolhead (idler)
++    float cam = p[C5_ABSORB_TENSION] * (float)line_table[i].n
++        * p[C5_ABSORB_TEETH] / p[C5_ABSORB_CYCLES];
++    if (source == LINE_TOOTH_X) {
++        // Current that stops the toolhead: d(x) and d(y) for the axes
++        float s = cam * p[C5_ABSORB_STRETCH_X];
++        struct complex_float mean = cf_scale(cf_add(stiff[0], stiff[1]), 0.5f);
++        struct complex_float need[2] = {
++            cf(mean.re + mean.im * s, mean.im - cam - mean.re * s), mean };
++        struct complex_float own = cf_scale(cf_add(need[0], need[1]), 0.5f);
++        struct complex_float cross = cf(0.5f * (need[0].re - need[1].re),
++                                        0.5f * (need[0].im - need[1].im));
++        l->drive[0][0] = l->drive[1][1] = cf_scale(cf_mul(own, ahead), -1.0f);
++        l->drive[0][1] = l->drive[1][0] =
++            cf_scale(cf_mul(cross, ahead), -1.0f);
++    } else {
++        for (uint_fast8_t k = 0; k < 2u; k++) {
++            l->drive[k][k] = cf_scale(cf_mul(
++                cf(stiff[k].re, stiff[k].im - cam), ahead), -1.0f);
++            l->drive[k][!k] = cf(0.0f, 0.0f);
++            l->only[k] = cf_mul(stiff[k], cf_inverse(
++                cf(stiff[k].re, stiff[k].im - cam)));
++        }
++    }
++}
++
++static struct {
++    struct c5_mclib_absorb_record block[2];
++    float window;
++    uint16_t count;
++    uint8_t which;
++} record;
++
++void __attribute__((weak))
++c5_mclib_absorb_ready(const struct c5_mclib_absorb_record *r)
++{
++    (void)r;
++}
++
++C5_FAST static void
++record_start(void)
++{
++    record.count = 0u;
++    memset(&record.block[record.which], 0, sizeof(record.block[0]));
++}
++
++C5_FAST static void
++record_line(uint_fast8_t i, struct complex_float back, const float current[2],
++            const float speed[2])
++{
++    struct c5_mclib_absorb_record *r = &record.block[record.which];
++    r->lines |= 1ull << i;
++    for (uint_fast8_t k = 0; k < 2u; k++) {
++        r->current[i][k][0] += record.window * back.re * current[k];
++        r->current[i][k][1] += record.window * back.im * current[k];
++        r->swing[i][k][0] += record.window * back.re * speed[k];
++        r->swing[i][k][1] += record.window * back.im * speed[k];
++    }
++}
++
++C5_FAST static void
++record_step(uint32_t now)
++{
++    struct c5_mclib_absorb_record *r = &record.block[record.which];
++    const float one = (float)LINE_PERIODS / C5_ABSORB_BLOCK;
++    for (uint_fast8_t k = 0; k < 2u; k++) {
++        const struct c5_mclib_motor *m = absorb_pair[k];
++        r->speed[k] += m->absorb.speed2 * one;
++        r->seen[k] += m->absorb.seen * one;
++        r->quadrature[k] += lines.quadrature[k]
++            * (1.0f / C5_ABSORB_BLOCK);
++        r->holding[k] += m->active_current * one;
++        if (record.count == C5_ABSORB_BLOCK / LINE_PERIODS / 2u)
++            r->cycle[k] = (float)m->absorb.cycle
++                + m->command_angle * (1.0f / ANGLE_TAU);
++    }
++    if (record.count == C5_ABSORB_BLOCK / LINE_PERIODS / 2u)
++        r->clock = now;
++    if (++record.count < C5_ABSORB_BLOCK / LINE_PERIODS)
++        return;
++    c5_mclib_absorb_ready(r);
++    record.which = !record.which;
++    record_start();
++}
++
++C5_FAST static void
++turns_sine_cosine(float turns, float *sine, float *cosine)
++{
++    sine_cosine((turns - (float)trunc_s32(turns)) * ANGLE_TAU, sine, cosine);
++}
++
++// The belt turns round. What still rings of the string goes on as it was; its
++// wave just turns against the teeth's now
++static void
++span_turns(uint_fast8_t k)
++{
++    struct span *a = &lines.span[k];
++    const struct c5_mclib_motor *m = absorb_pair[k];
++    a->way = a->way < 0 ? 1 : -1;
++    struct complex_float s = a->shorter[0];
++    float size = s.re * s.re + s.im * s.im;
++    if (size <= 0.0f)
++        return;
++    float sine, cosine;
++    turns_sine_cosine(m->absorb.p[C5_ABSORB_SIGN]
++                      * m->absorb.p[C5_ABSORB_TEETH]
++                      / m->absorb.p[C5_ABSORB_CYCLES]
++                      * ((float)m->absorb.turn
++                         + m->command_angle * (1.0f / ANGLE_TAU)),
++                      &sine, &cosine);
++    s = cf_mul(s, cf(cosine, sine));
++    s = cf_mul(s, s);
++    struct complex_float rings = cf(a->answer.re - a->end.re,
++                                    a->end.im - a->answer.im);
++    a->answer = cf_add(a->end, cf_scale(cf_mul(rings, cf(s.re, -s.im)),
++                                        1.0f / size));
++}
++
++C5_FAST static void
++span_setup(void)
++{
++    const float *p = absorb_pair[0]->absorb.p;
++    float turned[2], w[2];
++    for (uint_fast8_t k = 0; k < 2u; k++) {
++        const struct c5_mclib_motor *m = absorb_pair[k];
++        struct span *a = &lines.span[k];
++        float sign = m->absorb.p[C5_ABSORB_SIGN];
++        turned[k] = sign * ((float)m->absorb.cycle
++                            + m->command_angle * (1.0f / ANGLE_TAU));
++        float teeth = sign * p[C5_ABSORB_TEETH] / p[C5_ABSORB_CYCLES];
++        w[k] = teeth * m->absorb.speed2;
++        // how much further the teeth went than that speed says: the answer
++        // turns with them
++        float went = (float)(int16_t)(m->absorb.cycle - a->cycle) * ANGLE_TAU
++            + m->command_angle - a->angle;
++        a->cycle = m->absorb.cycle;
++        a->angle = m->command_angle;
++        a->ahead = __builtin_fabsf(went) > ANGLE_TAU ? 0.0f
++            : teeth * went - w[k] * LINE_PASS;
++    }
++    // both belts run from the back to the gantry: Y sets their length
++    float y = 0.5f * (turned[0] - turned[1]);
++    for (uint_fast8_t k = 0; k < C5_ABSORB_SPANS; k++) {
++        struct span *a = &lines.span[k];
++        const float *q = absorb_pair[k]->absorb.p;
++        float length = q[C5_ABSORB_SPAN_LENGTH] + y;
++        if (q[C5_ABSORB_SPAN_SPEED] <= 0.0f || length < 1.0f) {
++            a->length = 0.0f;
++            continue;
++        }
++        a->length = 1.0f / length;
++        a->late = q[C5_ABSORB_SPAN_FLANK]
++            * clip_upper_lower(absorb_pair[k]->absorb.speed2
++                               * absorb_pair[k]->absorb.p[C5_ABSORB_SIGN]
++                               / LINE_STILL, -1.0f, 1.0f);
++        float note = q[C5_ABSORB_SPAN_SPEED] * a->length;
++        float loss = q[C5_ABSORB_SPAN_LOSS];
++        struct complex_float at = cf(note * note - w[k] * w[k],
++                                     2.0f * loss * note * w[k]);
++        a->end = cf_scale(cf_inverse(at), note * note);
++        if (w[k] * (a->way < 0 ? -1.0f : 1.0f) < 0.0f)
++            span_turns(k);
++        float own = note * (1.0f - 0.5f * loss * loss);
++        struct complex_float x = cf(-loss * note * LINE_PASS,
++                                    ((a->way < 0 ? -own : own) - w[k])
++                                    * LINE_PASS);
++        // exp(x)
++        struct complex_float e = cf(1.0f + x.re * (1.0f / 3.0f),
++                                    x.im * (1.0f / 3.0f));
++        e = cf_mul(e, cf_scale(x, 0.5f));
++        e.re += 1.0f;
++        e = cf_mul(e, x);
++        e.re += 1.0f;
++        a->keep = e;
++    }
++}
++
++C5_FAST static struct complex_float
++span_shortens(uint_fast8_t k, uint_fast8_t n)
++{
++    const struct span *a = &lines.span[k];
++    // a small angle
++    struct complex_float v = cf_mul(a->answer, cf(1.0f, a->late));
++    if (n > 1u)
++        v = cf_mul(v, v);
++    return cf_scale(cf_mul(v, a->shorter[n - 1u]), a->length);
++}
++
++C5_FAST static void
++span_step(void)
++{
++    for (uint_fast8_t k = 0; k < C5_ABSORB_SPANS; k++) {
++        struct span *a = &lines.span[k];
++        if (a->length <= 0.0f)
++            continue;
++        struct complex_float d = cf(a->answer.re - a->end.re,
++                                    a->answer.im - a->end.im);
++        a->answer = cf_mul(cf_add(a->end, cf_mul(d, a->keep)), cf(
++            1.0f - 0.5f * a->ahead * a->ahead, -a->ahead));
++    }
++}
++
++C5_FAST static void
++lines_clear(void)
++{
++    if (lines.running)
++        for (uint_fast8_t i = 0; i < C5_ABSORB_LINES; i++)
++            lines.line[i].active = 0u;
++    lines.running = lines.recording = 0u;
++    lines.settled = 0u;
++    if (record.count)
++        record_start();
++    memset(&lines.sum, 0, sizeof(lines.sum));
++    memset(&lines.use, 0, sizeof(lines.use));
++    memset(lines.torque, 0, sizeof(lines.torque));
++    memset(lines.seen, 0, sizeof(lines.seen));
++    memset(lines.quadrature, 0, sizeof(lines.quadrature));
++    lines.current[0] = lines.current[1] = 0.0f;
++}
++
++// Hand out what the last pass made, and take what this one works on
++C5_FAST static void
++lines_pass(uint32_t now)
++{
++    const float *p = absorb_pair[0]->absorb.p;
++    lines.use = lines.sum;
++    memset(&lines.sum, 0, sizeof(lines.sum));
++    float belt[2], turned[2];
++    float turn = 1.0f / p[C5_ABSORB_CYCLES], tooth = turn * p[C5_ABSORB_TEETH];
++    const float ahead = LINE_AHEAD * (1.0f / ANGLE_TAU);
++    for (uint_fast8_t k = 0; k < 2u; k++) {
++        const struct c5_mclib_motor *m = absorb_pair[k];
++        lines.at.torque[k] = lines.torque[k] * (1.0f / LINE_PERIODS);
++        lines.at.speed[k] = lines.seen[k] * (1.0f / LINE_PERIODS);
++        // electrical cycles from the start, in belt direction
++        turned[k] = (float)m->absorb.turn
++            + m->command_angle * (1.0f / ANGLE_TAU)
++            + m->absorb.speed2 * ahead;
++        belt[k] = m->absorb.p[C5_ABSORB_SIGN] * turned[k];
++        float shift = lines.use.shift[k][0]
++            - lines.use.shift[k][1] * LINE_BEHIND;
++        lines.command[k] = turn * turned[k];
++        lines.at.base[LINE_MOTOR_A + k] =
++            turn * (turned[k] + lines.trail[k] + shift);
++    }
++    // turns of the tooth patterns
++    lines.at.base[LINE_TOOTH_A] = tooth * (belt[0] + lines.lean[0]);
++    lines.at.base[LINE_TOOTH_X] =
++        tooth * (0.5f * (belt[0] + belt[1]) + lines.behind);
++    lines.at.base[LINE_TOOTH_B] = tooth * (belt[1] + lines.lean[1]);
++    if (lines.recording)
++        record_step(now);
++    lines.recording = p[C5_ABSORB_RECORD] > 0.0f
++        && lines.settled >= LINE_WAIT;
++    if (lines.recording) {
++        float s, c;
++        turns_sine_cosine((float)record.count
++                          * ((float)LINE_PERIODS / C5_ABSORB_BLOCK), &s, &c);
++        record.window = (1.0f - c) * (2.0f * LINE_PERIODS / C5_ABSORB_BLOCK);
++    }
++    memset(lines.torque, 0, sizeof(lines.torque));
++    memset(lines.seen, 0, sizeof(lines.seen));
++    memset(lines.quadrature, 0, sizeof(lines.quadrature));
++    lines_trail();
++    span_setup();
++    span_step();
++}
++
++C5_FAST static void
++lines_add(float to[2], struct complex_float v, float speed)
++{
++    to[0] += v.re;
++    to[1] -= speed * v.im;
++}
++
++C5_FAST static void
++line_motor(struct line *l, uint_fast8_t k, struct complex_float phase)
++{
++    float sign = absorb_pair[k]->absorb.p[C5_ABSORB_SIGN];
++    struct complex_float v = cf_scale(cf_mul(phase, l->size[0]), sign);
++    lines_add(lines.sum.current[k], cf_mul(l->drive[k][k], v), l->speed);
++}
++
++C5_FAST static void
++line_teeth(struct line *l, uint_fast8_t i, uint8_t source,
++           struct complex_float phase)
++{
++    struct complex_float all[2];
++    for (uint_fast8_t k = 0; k < 2u; k++) {
++        all[k] = cf(0.0f, 0.0f);
++        if ((source == LINE_TOOTH_A && k) || (source == LINE_TOOTH_B && !k))
++            continue;
++        struct complex_float v = l->size[k];
++        // a string's swing shortens the belt too, but has no slope to climb
++        if (source != LINE_TOOTH_X && line_table[i].n <= C5_ABSORB_SPANS)
++            v = cf_add(v, cf_mul(l->only[k],
++                                 span_shortens(k, line_table[i].n)));
++        all[k] = cf_mul(phase, v);
++        lines_add(lines.sum.shift[k], cf_scale(
++            all[k], -absorb_pair[k]->absorb.p[C5_ABSORB_SIGN]
++            * (1.0f / ANGLE_TAU)), l->speed);
++    }
++    for (uint_fast8_t k = 0; k < 2u; k++)
++        lines_add(lines.sum.current[k],
++                  source == LINE_TOOTH_X
++                  ? cf_add(cf_mul(l->drive[k][0], all[0]),
++                           cf_mul(l->drive[k][1], all[1]))
++                  : cf_mul(l->drive[k][k], all[k]), l->speed);
++}
++
++// Part of a pass
++C5_FAST static void
++lines_slot(uint_fast8_t slot)
++{
++    // Few next to lines_pass() (slot 0) and line_setup() (slot 1)
++    static const uint8_t first[LINE_SLOTS + 1u] = {
++        0, 1, 2, 6, 12, 17, 23, 29, C5_ABSORB_LINES };
++    for (uint_fast8_t i = first[slot]; i < first[slot + 1u]; i++) {
++        struct line *l = &lines.line[i];
++        if (!l->active)
++            continue;
++        uint8_t source = line_table[i].source;
++        float s, c, n = (float)line_table[i].n;
++        if (lines.recording) {
++            float at = lines.at.base[source];
++            // against the command, not the rotor
++            if (source >= LINE_MOTOR_A)
++                at = lines.command[source - LINE_MOTOR_A];
++            turns_sine_cosine(n * at, &s, &c);
++            record_line(i, cf(c, -s), lines.at.torque, lines.at.speed);
++        }
++        turns_sine_cosine(n * lines.at.base[source], &s, &c);
++        if (source >= LINE_MOTOR_A)
++            line_motor(l, source - LINE_MOTOR_A, cf(c, s));
++        else
++            line_teeth(l, i, source, cf(c, s));
++    }
++}
++
++C5_FAST static void
++lines_update(uint_fast8_t axis, uint32_t now, float gate)
++{
++    if (!axis) {
++        if (lines.running) {
++            if (!lines.period) {
++                line_setup(lines.next);
++                lines.next = lines.next + 1u < C5_ABSORB_LINES
++                    ? lines.next + 1u : 0u;
++            }
++            lines_slot(2u * lines.period + 1u);
++        }
++        return;
++    }
++    if (++lines.period >= LINE_PERIODS)
++        lines.period = 0u;
++    if (gate <= 0.0f) {
++        if (lines.running)
++            lines_clear();
++        if (!lines.period) {
++            if (absorb_pair[0]->absorb.steady)
++                lines_trail();
++            span_setup();
++            span_step();
++        }
++        return;
++    }
++    if (!lines.running)
++        lines.period = 0u;
++    lines.running = 1u;
++    if (gate < 1.0f)
++        lines.settled = 0u;
++    else if (lines.settled < LINE_WAIT)
++        lines.settled++;
++    float at = (float)lines.period * CONTROL_PERIOD - LINE_BEHIND;
++    for (uint_fast8_t k = 0; lines.recording && k < 2u; k++) {
++        const struct c5_mclib_motor *m = absorb_pair[k];
++        float sign = m->absorb.p[C5_ABSORB_SIGN];
++        lines.torque[k] -= sign * (m->absorb.torque - m->absorb.torque_dc);
++        lines.seen[k] += sign * (m->absorb.seen - m->absorb.w_dc);
++        lines.quadrature[k] += m->absorb.quadrature;
++    }
++    if (!lines.period)
++        lines_pass(now);
++    // motor 0 takes it up in its next update
++    for (uint_fast8_t k = 0; k < 2u; k++)
++        lines.current[k] = gate * (
++            lines.use.current[k][0] + lines.use.current[k][1]
++            * (k ? at : at + CONTROL_PERIOD));
++    lines_slot(2u * lines.period);
++}
++
++// The rotor's swing around its command from the back-EMF, and the torque
++// current that lets it swing. Runs once command_angle is set.
++C5_FAST static void
++absorb_update(struct c5_mclib_motor *m, uint32_t now, float ia, float ib)
++{
++    struct c5_mclib_absorb *s = &m->absorb;
++    int16_t turns = (int16_t)(2.0f * s->p[C5_ABSORB_CYCLES]);
++    if (!s->primed) {
++        s->primed = 1u;
++        s->w = s->w_dc = s->swing = s->speed1 = s->speed2 = 0.0f;
++        s->gate = s->current = s->lean = s->angle_now = s->seen = 0.0f;
++        s->steady = 0u;
++        s->ia = ia;
++        s->ib = ib;
++        s->va = m->previous_voltage_a;
++        s->vb = m->previous_voltage_b;
++        s->angle = m->command_angle;
++        s->cycle = (int16_t)s->p[C5_ABSORB_START];
++        s->turn = (int16_t)(s->cycle % turns);
++        if (s->turn < 0)
++            s->turn += turns;
++        absorb_pair[m->axis] = m;
++        return;
++    }
++    float turned = m->command_angle - s->angle;
++    if (turned > ANGLE_PI_CORRECTION) {
++        turned -= ANGLE_TAU_CORRECTION;
++        s->cycle--;
++        s->turn = s->turn > 0 ? s->turn - 1 : turns - 1;
++    } else if (turned < -ANGLE_PI_CORRECTION) {
++        turned += ANGLE_TAU_CORRECTION;
++        s->cycle++;
++        s->turn = s->turn + 1 < turns ? s->turn + 1 : 0;
++    }
++    // back-EMF of the last period, on the command's axes in its middle
++    float l = m->inductance * C5_CONTROL_HZ;
++    float r = 0.5f * (m->resistance + s->hotter);
++    float dead = s->p[C5_ABSORB_DEAD_TIME];
++    float ea = s->va - r * (ia + s->ia) - l * (ia - s->ia)
++        - dead * clip_upper_lower(ABSORB_DEAD_SLOPE * (ia + s->ia),
++                                  -1.0f, 1.0f);
++    float eb = s->vb - r * (ib + s->ib) - l * (ib - s->ib)
++        - dead * clip_upper_lower(ABSORB_DEAD_SLOPE * (ib + s->ib),
++                                  -1.0f, 1.0f);
++    float sine, cosine, ed, eq;
++    sine_cosine(s->angle + 0.5f * turned, &sine, &cosine);
++    forward_transform(ea, eb, sine, cosine, &ed, &eq);
++    // the torque current now
++    float iq;
++    forward_transform(ia, ib, sine, cosine, &s->torque, &iq);
++    s->torque += 0.5f * turned * iq;
++    s->ia = ia;
++    s->ib = ib;
++    s->va = m->previous_voltage_a;
++    s->vb = m->previous_voltage_b;
++    s->angle = m->command_angle;
++    float command = turned * C5_CONTROL_HZ;
++    // The load holds the rotor a little behind the command. At speed that
++    // angle would make its swing look like speed.
++    s->speed1 += ABSORB_SPEED_LP * (command - s->speed1);
++    s->speed2 += ABSORB_SPEED_LP * (s->speed1 - s->speed2);
++    // It's calculated from the friction, and at speed corrected by what the
++    // back-EMF shows.
++    float lean = ANGLE_TAU * lines.trail[m->axis], omega = s->speed2;
++    float trust = clip_upper_lower((__builtin_fabsf(omega) - ABSORB_LEAN_SPEED)
++                                   * (1.0f / ABSORB_LEAN_SPEED), 0.0f, 1.0f);
++    if (trust > 0.0f) {
++        float now = clip_upper_lower(-eq / (m->motor_constant * omega),
++                                     -0.3f, 0.3f);
++        lean += trust * (now - lean);
++        s->angle_now += CONTROL_PERIOD * s->p[C5_ABSORB_LOWPASS]
++            * (now - s->angle_now);
++    } else if (m->active_current > 0.3f) {
++        // What else holds a slow rotor is resistance: 0.4 % more per degree
++        s->hotter = clip_upper_lower(
++            s->hotter + ABSORB_HEAT * (eq + m->motor_constant * omega * lean)
++            / m->active_current, -0.5f * m->resistance, 0.8f * m->resistance);
++    }
++    s->lean += ABSORB_LEAN_LP * (lean - s->lean);
++    s->quadrature = eq / m->motor_constant;
++    // The square of a big swing would look like speed too
++    lean = s->lean + trust * (s->angle_now - s->lean);
++    s->seen = -(ed * (1.0f - 0.5f * lean * lean) + lean * eq)
++        / m->motor_constant - command;
++    s->torque += lean * (iq - m->active_current)
++        - 0.5f * lean * lean * s->torque;
++    const float dt = CONTROL_PERIOD;
++    s->w_dc += dt * s->p[C5_ABSORB_HIGHPASS] * (s->seen - s->w_dc);
++    s->w += dt * s->p[C5_ABSORB_LOWPASS] * (s->seen - s->w_dc - s->w);
++    s->swing += dt * (s->w - s->p[C5_ABSORB_HIGHPASS] * s->swing);
++    s->torque_dc += dt * s->p[C5_ABSORB_HIGHPASS]
++        * (s->torque - s->torque_dc);
++    // steady speed?
++    if (__builtin_fabsf(s->speed1 - s->speed2) > ABSORB_CHANGE)
++        s->steady = 0u;
++    else if (s->steady < ABSORB_WAIT)
++        s->steady++;
++    if (s->steady < ABSORB_WAIT && s->gate <= 0.0f) {
++        // what the acceleration did isn't a swing to act on
++        s->w_dc += ABSORB_SPEED_LP * (s->seen - s->w_dc);
++        s->torque_dc += ABSORB_SPEED_LP * (s->torque - s->torque_dc);
++        s->w = s->swing = 0.0f;
++    }
++    if (s->steady >= ABSORB_WAIT && !m->fast_mode)
++        s->gate = s->gate + ABSORB_FADE_IN < 1.0f
++            ? s->gate + ABSORB_FADE_IN : 1.0f;
++    else
++        s->gate = s->gate > ABSORB_FADE_OUT ? s->gate - ABSORB_FADE_OUT : 0.0f;
++    float gate = s->gate;
++    const struct c5_mclib_motor *other = absorb_pair[!m->axis];
++    if (!other)
++        gate = 0.0f;
++    else if (other->absorb.gate < gate)
++        gate = other->absorb.gate;
++    if (other && s->p[C5_ABSORB_SIGN] != 0.0f)
++        lines_update(m->axis, now, gate);
++    float limit = s->p[C5_ABSORB_MAX_CURRENT];
++    s->current = clip_upper_lower(
++        gate * (s->p[C5_ABSORB_GIVE] * m->active_current * s->swing
++                - s->p[C5_ABSORB_DAMPING] * s->w)
++        + s->p[C5_ABSORB_SIGN] * lines.current[m->axis], -limit, limit);
++}
++
+ C5_FAST static void
+ nonfast_control(struct c5_mclib_motor *m, float ia, float ib,
+                 float *sine, float *cosine)
+@@ -1196,6 +1957,7 @@ nonfast_control(struct c5_mclib_motor *m, float ia, float ib,
+     m->reference_q = m->active_current;
+     if (m->ripple_active && m->mode == MODE_RUN)
+         m->reference_d -= vfa_correction(m);
++    m->reference_d -= m->absorb.current;
+     sine_cosine(m->command_angle, sine, cosine);
+     forward_transform(ia, ib, *sine, *cosine,
+                       &m->measured_d, &m->measured_q);
+@@ -1298,6 +2060,13 @@ c5_mclib_update(struct c5_mclib_motor *m, uint32_t now,
+             leave_fast_mode(m);
+     }
+ 
++    if (m->absorb.on) {
++        // what calibration found wrong with the current sensors
++        const float *p = m->absorb.p;
++        ia = (ia - p[C5_ABSORB_OFFSET_A]) * (1.0f - p[C5_ABSORB_GAIN]);
++        ib = (ib - p[C5_ABSORB_OFFSET_B]) * (1.0f + p[C5_ABSORB_GAIN]);
++    }
++
+     observer_update(m, ia, ib);
+     float initial_error;
+     if (m->axis < 2u)
+@@ -1319,6 +2088,8 @@ c5_mclib_update(struct c5_mclib_motor *m, uint32_t now,
+         run_state_update(m, initial_error);
+     if (m->mode == MODE_HOLD)
+         hold_current_update(m);
++    if (m->absorb.on)
++        absorb_update(m, now, ia, ib);
+ 
+     float sine, cosine;
+     if (m->axis < 2u && m->fast_mode)
+diff --git a/src/c5_mclib.h b/src/c5_mclib.h
+index 399202b3..1e1681c8 100644
+--- a/src/c5_mclib.h
++++ b/src/c5_mclib.h
+@@ -93,6 +93,75 @@ struct c5_mclib_timing {
+ #define C5_RIPPLE_HARMONICS 8
+ #define C5_RIPPLE_POINTS 6
+ 
++// Absorber (X/Y motors), off by default. At steady speed:
++// 1. Lines: the length errors that belt teeth make (on either motor's pulley,
++//    and on idlers that turn with X) and the motors' own ripple repeat with
++//    the steps. Their sizes come from the host's calibration
++//    (klippy/extras/mclib_absorb.py); the motors get the current that lets the
++//    toolhead ignore them.
++// 2. Damper: the back-EMF shows how the frame's swing pulls on the rotors;
++//    around its resonance they give way like a damper instead of holding.
++enum {
++    C5_ABSORB_ENABLE = 0,
++    C5_ABSORB_SIGN,             // +1 or -1: step direction to belt direction
++    C5_ABSORB_GIVE,             // share of the magnetic spring taken away
++    C5_ABSORB_DAMPING,          // A per rad/s (electrical) of rotor swing
++    C5_ABSORB_HIGHPASS,         // rad/s: below this the rotor holds
++    C5_ABSORB_LOWPASS,          // rad/s
++    C5_ABSORB_MAX_CURRENT,      // A
++    C5_ABSORB_ROTOR_GAIN,       // rad/s^2 of the free rotor per A
++    C5_ABSORB_TEETH,            // pulley teeth per motor turn
++    C5_ABSORB_CYCLES,           // electrical cycles per motor turn
++    C5_ABSORB_TENSION,          // belt tension as motor current, A
++    C5_ABSORB_STRETCH_X,        // belts along X: rad per A, toolhead held
++    C5_ABSORB_OFFSET_A,         // current sensors: offsets, A
++    C5_ABSORB_OFFSET_B,
++    C5_ABSORB_GAIN,             // half the difference of their gains
++    C5_ABSORB_FRICTION_X,       // toolhead friction as motor current, A
++    C5_ABSORB_FRICTION_Y,
++    C5_ABSORB_DRAG,             // the motor's own, A per rad/s
++    C5_ABSORB_FLANK,            // the teeth's play in the pulley, cycles
++    C5_ABSORB_SPAN_SPEED,       // belt between pulley and gantry, a string:
++                                // its wave's speed times pi, cycles/s * rad,
++    C5_ABSORB_SPAN_LENGTH,      // length at the lines' origin, cycles,
++    C5_ABSORB_SPAN_LOSS,        // damping, and how much later than the teeth
++    C5_ABSORB_SPAN_FLANK,       // lean on their flank they shake it, rad
++    C5_ABSORB_DEAD_TIME,        // V the bridge loses, against the current
++    C5_ABSORB_START,            // electrical cycles (whole) from the lines'
++                                // origin to where the motor is now
++    C5_ABSORB_RECORD,           // 1: write records
++    C5_ABSORB_PARAMS
++};
++#define C5_ABSORB_LINES 33
++#define C5_ABSORB_SPANS 2       // and two strings, numbered after the lines
++// Calibration: what is seen at every line over a block of steady motion,
++// against the line's phase, with a Hann window
++#define C5_ABSORB_BLOCK 8192u
++struct c5_mclib_absorb_record {
++    uint32_t clock;             // middle of the block
++    float cycle[2];             // both motors there
++    float speed[2];             // rad/s electrical
++    float seen[2];              // speed the back-EMF shows less that, rad/s
++    float quadrature[2];        // back-EMF across the rotor, as rad/s
++    float holding[2];           // current on the rotor, A
++    uint64_t lines;             // which of them move
++    // torque current (A) and swing speed (rad/s) of both motors, in belt
++    // direction: re, im
++    float current[C5_ABSORB_LINES][2][2];
++    float swing[C5_ABSORB_LINES][2][2];
++};
++struct c5_mclib_absorb {
++    float p[C5_ABSORB_PARAMS];
++    uint8_t on, primed;
++    uint16_t steady;
++    int16_t cycle;              // electrical cycles since the lines' origin
++    int16_t turn;               // the same, mod 2 turns
++    float va, vb, ia, ib, angle;
++    float seen, torque, torque_dc, w, w_dc, swing, speed1, speed2, gate, current, lean, angle_now,
++        quadrature;
++    float hotter;               // ohm above the configured resistance
++};
++
+ struct c5_mclib_motor {
+     uint32_t last_step, last_period, elapsed, next_step;
+     uint32_t stop_timeout, hold_delay, ramp_ticks;
+@@ -143,6 +212,7 @@ struct c5_mclib_motor {
+     uint8_t track_source;
+     struct c5_mclib_health health;
+     struct c5_mclib_timing timing;
++    struct c5_mclib_absorb absorb;
+ };
+ 
+ struct c5_mclib_acq {
+@@ -180,6 +250,14 @@ void c5_mclib_ripple(struct c5_mclib_motor *m, uint8_t harmonic,
+ // Current command to current delay the VFA correction runs ahead of, in
+ // nanoseconds
+ void c5_mclib_vfa_delay(struct c5_mclib_motor *m, uint32_t delay_ns);
++// Absorber parameter INDEX (C5_ABSORB_*) as the bits of a float
++void c5_mclib_absorb_param(struct c5_mclib_motor *m, uint8_t index,
++                           uint32_t bits);
++// How big a line is: re, im for motor or belt 0, then 1
++void c5_mclib_absorb_line(uint8_t line, const float value[4]);
++// Called from the control interrupt when a record is complete. It stays as it
++// is until the next block's end
++void c5_mclib_absorb_ready(const struct c5_mclib_absorb_record *record);
+ void c5_mclib_direction(struct c5_mclib_motor *m, uint8_t direction);
+ void c5_mclib_step(struct c5_mclib_motor *m, uint32_t now);
+ // When the step queue knows its next step: C5_NEXT_AT with its motor time,

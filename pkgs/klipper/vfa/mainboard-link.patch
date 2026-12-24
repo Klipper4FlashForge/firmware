@@ -1,0 +1,105 @@
+diff --git a/scripts/build_c5_update.py b/scripts/build_c5_update.py
+index 3f5c067fa..f2e8d42ba 100644
+--- a/scripts/build_c5_update.py
++++ b/scripts/build_c5_update.py
+@@ -651,7 +651,7 @@ BOARD_PROFILES = {
+             "FLASH_BOOT_ADDRESS": "0x08000000", "FLASH_SIZE": "0x100000",
+             "RAM_START": "0x24000000", "RAM_SIZE": "0x80000",
+             "STACK_SIZE": "4096", "CLOCK_FREQ": "600000000",
+-            "CLOCK_REF_FREQ": "25000000", "SERIAL_BAUD": "460800",
++            "CLOCK_REF_FREQ": "25000000", "SERIAL_BAUD": "230400",
+         },
+         "forbidden_config": {
+             "C5_EBOARD", "C5_HEATERBOARD", "C5_LEVELBOARD",
+@@ -660,7 +660,7 @@ BOARD_PROFILES = {
+         "required_constants": {
+             "MCU": "gd32h737vgt6", "ADC_MAX": 4095,
+             "CLOCK_FREQ": 600000000, "RECEIVE_WINDOW": 192,
+-            "RESERVE_PINS_serial": "PA10,PA9", "SERIAL_BAUD": 460800,
++            "RESERVE_PINS_serial": "PA10,PA9", "SERIAL_BAUD": 230400,
+             "STATS_SUMSQ_BASE": 256,
+         },
+         "required_enumerations": {
+diff --git a/src/Kconfig b/src/Kconfig
+index eddaa6a96..b7dcbba7c 100644
+--- a/src/Kconfig
++++ b/src/Kconfig
+@@ -54,8 +54,8 @@ config SERIAL_BOOTLOADER_SIDECHANNEL
+ config SERIAL_BAUD
+     depends on SERIAL
+     int "Baud rate for serial port" if LOW_LEVEL_OPTIONS
+-    default 460800 if C5_EBOARD || C5_MAINBOARDGD
+-    default 230400 if C5_LEVELBOARD || C5_HEATERBOARD
++    default 460800 if C5_EBOARD
++    default 230400 if C5_LEVELBOARD || C5_HEATERBOARD || C5_MAINBOARDGD
+     default 250000
+     help
+         Specify the baud rate of the serial port. This should be set
+diff --git a/src/c5_mainboardgd.c b/src/c5_mainboardgd.c
+index 11d12da9d..1a2516537 100644
+--- a/src/c5_mainboardgd.c
++++ b/src/c5_mainboardgd.c
+@@ -14,6 +14,7 @@
+ #include "c5_mainboardgd.h" // c5_mainboardgd_init_motors
+ #include "command.h" // DECL_COMMAND
+ #include "sched.h" // sched_is_shutdown
++#include "generic/serial_irq.h" // console_is_idle
+ 
+ #define C5_MOTOR_COUNT 3
+ 
+@@ -498,7 +499,11 @@ command_mclib_query_absorb(uint32_t *args)
+ DECL_COMMAND(command_mclib_query_absorb, "mclib_query_absorb oid=%c");
+ 
+ // What the motors saw of a wall, for the host's calibration: one block of
+-// C5_ABSORB_BLOCK periods in messages of at most 64 bytes, one per task run
++// C5_ABSORB_BLOCK periods in messages of at most 64 bytes. console_sendf()
++// drops what does not fit in its buffer, so each waits until the last one is
++// out, and ABSORB_SEND_US apart they leave room for other messages. A block
++// lasts 410 ms, sending it 140 ms.
++#define ABSORB_SEND_US 4000
+ static struct task_wake absorb_wake;
+ static const struct c5_mclib_absorb_record *volatile absorb_record;
+ static volatile uint32_t absorb_clock;
+@@ -527,6 +532,13 @@ c5_mclib_absorb_task(void)
+     }
+     if (!r)
+         return;
++    static uint32_t sent_at;
++    if (timer_read_time() - sent_at < timer_from_us(ABSORB_SEND_US)
++        || !console_is_idle()) {
++        sched_wake_task(&absorb_wake);
++        return;
++    }
++    sent_at = timer_read_time();
+     uint32_t v[8], clock = absorb_clock;
+     if (next < 2) {
+         const float part[2][4] = {
+diff --git a/src/generic/serial_irq.c b/src/generic/serial_irq.c
+index 98910735a..c3a4444ee 100644
+--- a/src/generic/serial_irq.c
++++ b/src/generic/serial_irq.c
+@@ -89,6 +89,13 @@ console_task(void)
+ }
+ DECL_TASK(console_task);
+ 
++// Whether everything handed to console_sendf() has left the buffer
++int
++console_is_idle(void)
++{
++    return readb(&transmit_pos) >= readb(&transmit_max);
++}
++
+ // Encode and transmit a "response" message
+ void
+ console_sendf(const struct command_encoder *ce, va_list args)
+diff --git a/src/generic/serial_irq.h b/src/generic/serial_irq.h
+index 9aa96ab19..3f32bdcdd 100644
+--- a/src/generic/serial_irq.h
++++ b/src/generic/serial_irq.h
+@@ -9,5 +9,6 @@ void serial_enable_tx_irq(void);
+ // serial_irq.c
+ void serial_rx_byte(uint_fast8_t data);
+ int serial_get_tx_byte(uint8_t *pdata);
++int console_is_idle(void);
+ 
+ #endif // serial_irq.h

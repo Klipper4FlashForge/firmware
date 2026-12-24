@@ -66,7 +66,7 @@ DOCKER_BASE = $(DOCKER) run --rm -i \
           -v "$(CURDIR)":"$(CURDIR)" -w "$(CURDIR)" \
           $(if $(ASSET_ROOT),-v "$(ASSET_ROOT)":"$(ASSET_ROOT)",) \
           $(APK_SIGN_MOUNT) \
-          -e MODEL -e TARGET_MACHINE -e CONFIG_ENV -e APK_SIGN_KEY
+          -e MODEL -e TARGET_MACHINE -e VFA_MODE -e CONFIG_ENV -e APK_SIGN_KEY
 
 # THE BUILD LANE RUNS AS YOU, NOT AS root. Without this every `make build` and
 # `make packages` fills work/ with root-owned files that the user who started
@@ -124,6 +124,10 @@ help:
 	@echo
 	@echo 'Models: packages are model-specific and refuse to install on the'
 	@echo 'other one. MODEL=Creator5 make build  builds the non-Pro variant.'
+	@echo
+	@echo 'Experimental: VFA_MODE=noflash|flash on packages and build adds the'
+	@echo 'fine-wave correction; flash also reflashes the mainboard. See'
+	@echo 'tools/vfa/README.md.'
 	@echo
 	@echo 'Recovery: keep a copy of the STOCK FlashForge .tgz on a spare stick.'
 	@echo 'Flashing it restores every file the mod touches.'

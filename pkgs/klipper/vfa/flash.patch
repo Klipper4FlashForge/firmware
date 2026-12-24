@@ -1,0 +1,1460 @@
+diff --git a/klippy/extras/mclib_absorb.py b/klippy/extras/mclib_absorb.py
+new file mode 100644
+index 0000000..509731c
+--- /dev/null
++++ b/klippy/extras/mclib_absorb.py
+@@ -0,0 +1,446 @@
++# Cancels the frame's fine waves (VFA) in the mainboard: hosts the absorber of
++# src/c5_mclib.c and its calibration
++#
++# Copyright (C) 2026
++#
++# This file may be distributed under the terms of the GNU GPLv3 license.
++import json
++import logging
++import math
++import os
++import struct
++
++import numpy as np
++
++from . import mclib_absorb_fit as fitting
++
++MOTORS = ('stepper_x', 'stepper_y')
++# Walls of the calibration: speeds and places. From the second pass on what is
++# known so far is cancelled, so that what is left shows
++PASSES = (
++    ((24, 30, 36, 43, 52, 62, 75, 90, 108, 135, 170), ((-55, -52), (41, 23))),
++    ((20, 23, 27, 32, 39, 48, 57, 68, 83, 100, 150), ((-35, 30), (20, -41))),
++    ((21, 25, 29, 34, 41, 50, 60, 71, 88, 122, 160), ((-69, -29), (51, -10))))
++TOUCH_UP = (((25, 43, 88, 125), ((-55, 30),)), ((21, 33, 60, 150), ((35, -40),)))
++TOUCH_UP_ROWS = (-50., 0., 50., 100.)
++REST = .06
++# Mean square of what a fit leaves unexplained, in units of the noise
++MAX_MISFIT = 1.6
++NONE = dict(offset_a=0., offset_b=0., gain=0., dead_time=0.)
++
++
++def float_bits(value):
++    return struct.unpack('<I', struct.pack('<f', value))[0]
++
++
++def bits_float(value):
++    return struct.unpack('<f', struct.pack('<I', value & 0xffffffff))[0]
++
++
++def travel(segment, start, accel, times):
++    """Distance along a segment that starts at rest at start"""
++    x0, y0, x1, y1, v = segment
++    length = math.hypot(x1 - x0, y1 - y0)
++    v = min(v, math.sqrt(length * accel))
++    ramp = v / accel
++    total = length / v + ramp
++    t = np.clip(times - start, 0., total)
++    return np.where(
++        t < ramp, .5 * accel * t * t, np.where(
++            t < total - ramp, v * (t - .5 * ramp),
++            length - .5 * accel * (total - t) ** 2))
++
++
++class MCLibAbsorb:
++    def __init__(self, config):
++        self.printer = config.get_printer()
++        self.gcode = self.printer.lookup_object('gcode')
++        self.accel_chip = config.get('accel_chip', 'lis2dw')
++        self.accel = config.getfloat('accel', 5000., above=0.)
++        self.travel_speed = config.getfloat('travel_speed', 200., above=0.)
++        self.center = config.getfloatlist('center', (130., 130.), count=2)
++        self.limits = config.getfloatlist('limits', (12., 240.), count=2)
++        self.teeth = config.getint('pulley_teeth', 20, minval=10)
++        # The motors first: they look up their steppers and the mainboard
++        self.motors = [self.printer.load_object(config, 'mclib ' + n)
++                       for n in MOTORS]
++        # wanted: on whenever X and Y are homed
++        self.wanted = config.getboolean('enable', False)
++        folder = os.path.dirname(
++            self.printer.get_start_args().get('config_file', ''))
++        self.path = config.get('state_file',
++                               os.path.join(folder, 'mclib_absorb.json'))
++        self.state, self.active, self.machine = None, False, None
++        self.records, self.queries = {}, {}
++        self.mcu = self.set_cmd = self.line_cmd = self.timing_cmd = None
++        self.timing = {}
++        self.printer.register_event_handler('klippy:mcu_identify',
++                                            self._identify)
++        self.printer.register_event_handler('klippy:connect', self._connect)
++        self.printer.register_event_handler('homing:home_rails_end',
++                                            self._homed)
++        self.printer.register_event_handler('stepper_enable:motor_off',
++                                            self._motor_off)
++        for name in ('MCLIB_ABSORB_CALIBRATE', 'MCLIB_ABSORB_TOUCH_UP',
++                     'SET_MCLIB_ABSORB', 'MCLIB_TIMING'):
++            self.gcode.register_command(
++                name, getattr(self, 'cmd_' + name),
++                desc=getattr(self, 'cmd_%s_help' % name))
++
++    # Setup
++    def _identify(self):
++        self.mcu = self.motors[0].stepper.get_mcu()
++        self.mcu.register_config_callback(self._build)
++
++    def _build(self):
++        lookup = self.mcu.try_lookup_command
++        self.set_cmd = lookup('mclib_set_absorb oid=%c index=%c value=%u')
++        if self.set_cmd is None:
++            logging.warning("mclib_absorb needs newer mainboard firmware")
++            return
++        self.line_cmd = lookup(
++            'mclib_set_absorb_line line=%c v0=%u v1=%u v2=%u v3=%u')
++        self.mcu.register_response(self._head, 'mclib_absorb_head')
++        self.mcu.register_response(self._record, 'mclib_absorb_record')
++        self.timing_cmd = lookup('mclib_query_timing oid=%c')
++        if self.timing_cmd is not None:
++            for m in self.motors:
++                self.mcu.register_response(self._timing, 'mclib_timing_run',
++                                           m.oid)
++
++    def _connect(self):
++        x = self.motors[0]
++        self.machine = fitting.Machine(
++            x.stepper.get_rotation_distance()[0],
++            tuple(-1 if m.stepper.get_dir_inverted()[0] else 1
++                  for m in self.motors),
++            tuple(self.center), x.run_current * 1e-3, x.hold_current * 1e-3,
++            x.motor_rs * 1e-3, x.motor_ls * 1e-6, x.motor_km * 1e-6,
++            self.teeth, tuple(self.limits), self.accel, self.travel_speed)
++        if os.path.exists(self.path):
++            try:
++                with open(self.path) as f:
++                    self.state = json.load(f)
++            except (OSError, ValueError):
++                logging.exception("mclib_absorb: can't read %s", self.path)
++
++    # The mainboard
++    def _block(self, params):
++        """What has come of the block a message belongs to. Its clock is made
++        whole at once: 32 bits of it repeat every 7 s, a drive takes minutes"""
++        return self.records.setdefault(
++            self.mcu.clock32_to_clock64(params['clock']),
++            (np.zeros((5, 2)), {}))
++
++    def _head(self, params):
++        r = self._block(params)
++        for i, n in enumerate(('cycle', 'speed', 'quadrature', 'seen',
++                               'holding')):
++            r[0][i, params['motor']] = bits_float(params[n])
++
++    def _record(self, params):
++        r = self._block(params)
++        r[1][params['line']] = [bits_float(params[k]) for k in (
++            'c0', 'c1', 'c2', 'c3', 's0', 's1', 's2', 's3')]
++
++    def _standing(self):
++        """Per motor its cycles and angle, from the count's start, at rest"""
++        out = []
++        for m in self.motors:
++            if m.oid not in self.queries:
++                self.queries[m.oid] = self.mcu.lookup_query_command(
++                    'mclib_query_absorb oid=%c',
++                    'mclib_absorb oid=%c cycle=%i angle=%u', oid=m.oid)
++            r = self.queries[m.oid].send([m.oid])
++            out.append((r['cycle'], bits_float(r['angle'])))
++        return out
++
++    def _belts(self):
++        """Belt travel (A, B) from the origin, mm, where the motors stand"""
++        kin = self.printer.lookup_object('toolhead').get_kinematics()
++        pos = {s.get_name(): s.get_commanded_position()
++               for s in kin.get_steppers()}
++        x, y = self.center
++        return pos[MOTORS[0]] - (x + y), pos[MOTORS[1]] - (x - y)
++
++    def _phases(self, standing):
++        """Motor angles at the origin"""
++        m = self.machine
++        return [math.remainder(a - s * m.radian * b, 2. * math.pi)
++                for (_, a), s, b in zip(standing, m.sign, self._belts())]
++
++    def _send(self, state, **more):
++        """Everything to the mainboard, at rest"""
++        self.printer.lookup_object('toolhead').wait_moves()
++        standing, m = self._standing(), self.machine
++        # the cycle each motor is in, by where the belts stand and what was
++        # found at the origin when the printer was calibrated
++        start = []
++        for (_, angle), now, home, sign, belt in zip(
++                standing, self._phases(standing), state['home'], m.sign,
++                self._belts()):
++            turned = (sign * m.radian * belt + home
++                      + math.remainder(now - home, 2. * math.pi))
++            start.append(int(round((turned - angle) / (2. * math.pi))))
++        # off while it changes
++        for motor in self.motors:
++            self.set_cmd.send([motor.oid, 0, float_bits(0.)])
++        for i, v in enumerate(state.get('lines', [])):
++            self.line_cmd.send([i] + [float_bits(x) for x in v])
++        for k, i, v in fitting.parameters(m, state, start, **more):
++            self.set_cmd.send([self.motors[k].oid, i, float_bits(v)])
++
++    def _on(self, state):
++        self._send(state)
++        self.active = True
++
++    def _off(self):
++        if self.active:
++            self.active = False
++            for motor in self.motors:
++                self.set_cmd.send([motor.oid, 0, float_bits(0.)])
++
++    def _homed(self, homing_state, rails):
++        # Where the origin is has changed
++        if self.set_cmd is not None and set(homing_state.get_axes()) & {0, 1}:
++            self._off()
++            if self.wanted and self.state is not None:
++                self.printer.get_reactor().register_callback(self._resume)
++
++    def _resume(self, eventtime):
++        with self.gcode.get_mutex():
++            if self.wanted and not self.active and self._is_homed():
++                self._on(self.state)
++
++    def _motor_off(self, print_time):
++        self._off()
++
++    def _is_homed(self):
++        homed = self.printer.lookup_object('toolhead').get_status(
++            self.printer.get_reactor().monotonic())['homed_axes']
++        return 'x' in homed and 'y' in homed
++
++    # Measuring
++    def _walls(self, gcmd, segments, state, **more):
++        """Drives the walls and returns what fitting.Records wants"""
++        toolhead = self.printer.lookup_object('toolhead')
++        chip = self.printer.lookup_object(self.accel_chip)
++        settings = dict(record=1.)
++        self._send(state, **dict(settings, **more))
++        self.records = {}
++        client = chip.start_internal_client()
++        drives = []
++        try:
++            for seg in segments:
++                toolhead.manual_move([seg[0], seg[1]], self.travel_speed)
++                toolhead.dwell(REST)
++                start = toolhead.get_last_move_time()
++                toolhead.manual_move([seg[2], seg[3]], seg[4])
++                drives.append((start, toolhead.get_last_move_time()))
++                toolhead.dwell(REST)
++            toolhead.wait_moves()
++            toolhead.dwell(.6)
++            toolhead.wait_moves()
++        finally:
++            client.finish_measurements()
++        got = sorted(
++            ((self.mcu.clock_to_print_time(c), r)
++             for c, r in self.records.items()), key=lambda i: i[0])
++        # only what lies within a wall
++        half = fitting.BLOCK / fitting.CONTROL_HZ / 2.
++        got = [(t, r) for t, r in got if any(
++            a < t - half and t + half < b for a, b in drives)]
++        if len(got) < len(segments) / 2:
++            raise gcmd.error("The mainboard sent only %d records of %d walls"
++                             % (len(got), len(segments)))
++        lines = np.zeros((len(got), len(fitting.LINES), 8))
++        for i, (_, (_, by_line)) in enumerate(got):
++            for j, v in by_line.items():
++                lines[i, j] = v
++        samples = np.array([(s.time, s.accel_x, s.accel_y)
++                            for s in client.get_samples()])
++        if len(samples) < 1000:
++            raise gcmd.error("No accelerometer data from %s"
++                             % (self.accel_chip,))
++        # the belts' path at rest between the walls doesn't matter
++        t = np.arange(drives[0][0], drives[-1][1], 1e-3)
++        x, y = np.empty(len(t)), np.empty(len(t))
++        at = np.searchsorted([a for a, _ in drives], t, 'right') - 1
++        for i, (seg, (start, _)) in enumerate(zip(segments, drives)):
++            m = at == i
++            s = travel(seg, start, self.accel, t[m]) / math.hypot(
++                seg[2] - seg[0], seg[3] - seg[1])
++            x[m] = seg[0] + s * (seg[2] - seg[0]) - self.center[0]
++            y[m] = seg[1] + s * (seg[3] - seg[1]) - self.center[1]
++        return (np.array([a for a, _ in got]),
++                np.array([r[0].reshape(-1) for _, r in got]), lines,
++                samples[:, 0], samples[:, 1:3], state['sensors'],
++                (t, x + y, x - y))
++
++    def _work(self, method, *args):
++        """A fit in its own process, so that the printer goes on"""
++        from . import shaper_calibrate
++        return shaper_calibrate.ShaperCalibrate(
++            self.printer).background_process_exec(method, args)
++
++    def _begin(self, gcmd):
++        if self.set_cmd is None:
++            raise gcmd.error("mclib_absorb needs newer mainboard firmware")
++        if not self._is_homed():
++            raise gcmd.error("Home X and Y first")
++
++    def _measure(self, run, gcmd):
++        """Measures with the acceleration the walls need, and leaves the
++        absorber as it was if that fails"""
++        toolhead = self.printer.lookup_object('toolhead')
++        old, was = toolhead.get_max_velocity()[1], self.active
++        script = self.gcode.run_script_from_command
++        script("SAVE_GCODE_STATE NAME=mclib_absorb\n"
++               "SET_VELOCITY_LIMIT ACCEL=%.1f" % (self.accel,))
++        try:
++            state, physical = run(gcmd)
++        except self.printer.command_error:
++            self.active = True
++            if was and self._is_homed():
++                self._on(self.state)
++            else:
++                self._off()
++            raise
++        finally:
++            script("SET_VELOCITY_LIMIT ACCEL=%.1f\n"
++                   "RESTORE_GCODE_STATE NAME=mclib_absorb" % (old,))
++        self.state, self.wanted = state, True
++        self._on(state)
++        gcmd.respond_info(
++            "Frame X %(fx).1f Hz %(Mx).2f kg, Y %(fy).1f Hz %(My).2f kg, "
++            "belt tension %(T).1f N, friction %(fricx).3f %(fricy).3f A"
++            % physical)
++
++    def _places(self, passes):
++        x, y = self.center
++        return [(v, [(x + a, y + b) for a, b in p]) for v, p in passes]
++
++    cmd_MCLIB_ABSORB_CALIBRATE_help = (
++        "Learn the frame, belts and motor ripple from walls without plastic")
++
++    def cmd_MCLIB_ABSORB_CALIBRATE(self, gcmd):
++        self._begin(gcmd)
++        self._measure(self._calibrate, gcmd)
++        with open(self.path + '.new', 'w') as f:
++            json.dump(self.state, f)
++        os.replace(self.path + '.new', self.path)
++
++    def _calibrate(self, gcmd):
++        m = self.machine
++        self.printer.lookup_object('toolhead').wait_moves()
++        state = dict(home=self._phases(self._standing()),
++                     sensors=[dict(NONE), dict(NONE)])
++        raw = self._walls(gcmd, fitting.crawl(m), state, give=0., damping=0.)
++        state['sensors'] = self._work(crawled, m, raw)
++        walls, guess = [], None
++        for i, (speeds, places) in enumerate(self._places(PASSES)):
++            gcmd.respond_info("Walls, part %d of %d" % (i + 1, len(PASSES)))
++            seg = fitting.walls(m, speeds, places)
++            if i > 1:
++                seg += fitting.notes(m, physical)
++            walls.append(self._walls(gcmd, seg, state))
++            found, physical, guess, misfit = self._work(calibrated, m, walls,
++                                                        guess)
++            state.update(found)
++        if misfit > MAX_MISFIT:
++            raise gcmd.error(
++                "This printer's motors or frame don't behave as mclib_absorb "
++                "expects (misfit %.1f), so nothing has changed" % (misfit,))
++        return state, physical
++
++    cmd_MCLIB_ABSORB_TOUCH_UP_help = (
++        "After homing: find what drifted since MCLIB_ABSORB_CALIBRATE")
++
++    def cmd_MCLIB_ABSORB_TOUCH_UP(self, gcmd):
++        self._begin(gcmd)
++        if self.state is None:
++            raise gcmd.error("Run MCLIB_ABSORB_CALIBRATE first")
++        self._measure(self._touch_up, gcmd)
++
++    def _touch_up(self, gcmd):
++        m, state = self.machine, self.state
++        raw = [self._walls(gcmd, sum(
++            (fitting.walls(m, *a) for a in self._places(TOUCH_UP)), []),
++            state)]
++        # The belts' notes move with their tension: closer to them when that
++        # is known
++        physical = self._work(touched_up, m, raw, state['known'], 1)[1]
++        raw.append(self._walls(gcmd, fitting.notes(
++            m, physical, [self.center[1] + r for r in TOUCH_UP_ROWS],
++            (-.012, .012, -.012, .012), 1.05), state))
++        found, physical, misfit = self._work(touched_up, m, raw,
++                                             state['known'])
++        if misfit > MAX_MISFIT:
++            raise gcmd.error(
++                "The frame isn't what it was when it was calibrated (misfit "
++                "%.1f): run MCLIB_ABSORB_CALIBRATE" % (misfit,))
++        return dict(state, **found), physical
++
++    cmd_SET_MCLIB_ABSORB_help = "Turn the cancelling of fine waves on or off"
++
++    def cmd_SET_MCLIB_ABSORB(self, gcmd):
++        self.wanted = bool(gcmd.get_int('ENABLE', minval=0, maxval=1))
++        if not self.wanted:
++            self._off()
++            return
++        self._begin(gcmd)
++        if self.state is None:
++            raise gcmd.error("Run MCLIB_ABSORB_CALIBRATE first")
++        self._on(self.state)
++
++    def _timing(self, params):
++        self.timing[params['oid']] = params
++
++    cmd_MCLIB_TIMING_help = (
++        "Is the mainboard fast enough: its motor control since the last call")
++
++    def cmd_MCLIB_TIMING(self, gcmd):
++        if self.timing_cmd is None:
++            raise gcmd.error("mclib_absorb needs newer mainboard firmware")
++        reactor = self.printer.get_reactor()
++        mhz = self.mcu.seconds_to_clock(1.) / 1e6
++        self.timing = {}
++        for name, motor in zip(MOTORS, self.motors):
++            self.timing_cmd.send([motor.oid])
++            for _ in range(20):
++                if motor.oid in self.timing:
++                    break
++                reactor.pause(reactor.monotonic() + .05)
++            t = self.timing.get(motor.oid)
++            if t is None:
++                raise gcmd.error("%s: no answer about timing" % (name,))
++            gcmd.respond_info(
++                "%s: while moving max %.1f us of 50, %u late updates, %u "
++                "updates" % (name, t['run_max'] / mhz, t['missed'],
++                             t['run_samples']))
++
++    def get_status(self, eventtime):
++        return {'active': self.active, 'calibrated': self.state is not None}
++
++
++# In their own process
++def crawled(machine, raw):
++    return fitting.sensors(machine, fitting.Records(machine, *raw))
++
++
++def calibrated(machine, walls, guess):
++    records = [fitting.Records(machine, *raw) for raw in walls]
++    fit = fitting.Fit(machine, records,
++                      fitting.friction(machine, records[0]), guess=guess)
++    fit.run(2 if guess else 3)
++    return fit.state(), fit.physical(), fit.found(), fit.misfit
++
++
++def touched_up(machine, walls, known, rounds=2):
++    fit = fitting.Fit(machine, [fitting.Records(machine, *raw)
++                                for raw in walls], before=known).run(rounds, 3)
++    return fit.state(), fit.physical(), fit.misfit
++
++
++def load_config(config):
++    return MCLibAbsorb(config)
+diff --git a/klippy/extras/mclib_absorb_fit.py b/klippy/extras/mclib_absorb_fit.py
+new file mode 100644
+index 0000000..f906d36
+--- /dev/null
++++ b/klippy/extras/mclib_absorb_fit.py
+@@ -0,0 +1,1002 @@
++# What the mainboard's absorber has to know about this printer, worked out
++# from what its motors and the toolhead's accelerometer saw of some walls
++#
++# Copyright (C) 2026
++#
++# This file may be distributed under the terms of the GNU GPLv3 license.
++#
++# The model. Each belt tooth that enters a pulley or a toothed idler changes
++# the belt's length a little; the rotors have torque ripple. A line is one of
++# these waves: n per turn, fixed to a motor's or an idler's angle. Two things
++# are seen of every line: how the rotors swing against the pull of the belts
++# (motor records), and how the toolhead's mass answers that pull
++# (accelerometer). Between them lie the belts' stretch and the toolhead's
++# mass, which decide how a line has to be cancelled at a speed. So the fit
++# looks for the machine (Fit.NAMES, nonlinear, rough expectations are enough)
++# and all lines (linear) together.
++import math
++import numpy as np
++
++TAU = 2. * math.pi
++CONTROL_HZ, BLOCK = 20000., 8192     # C5_CONTROL_HZ, C5_ABSORB_BLOCK
++LINE_LATE = 7. / CONTROL_HZ          # LINE_AHEAD + LINE_BEHIND: records are
++#                                      averages of 4 periods, this much older
++#                                      than the angles they are sorted by
++# line_table in src/c5_mclib.c: teeth of belt A's pulley, the X idlers, belt
++# B's pulley, then the ripple of both motors
++ELECTRICAL = 50                      # motor cycles per turn
++RIPPLE = (49, 50, 51, 99, 100, 101, 150, 199, 200, 201, 300, 400)
++LINES = ([(s, n) for s in "AXB" for n in (1, 2, 3)]
++         + [(s, n) for s in "ab" for n in RIPPLE])
++PARAMS = """enable sign give damping highpass lowpass max_current rotor_gain
++    teeth cycles tension stretch_x offset_a offset_b gain friction_x friction_y drag
++    flank span_speed span_length span_loss span_flank
++    dead_time start record""".split()
++BELT_WEIGHT = .0084                  # kg/m, 6 mm GT2: only where the search
++#                                      for the belts' notes starts
++STRING_SQUARE = .11                  # largest share of a string's swing (rad
++#                                      cycles) that its square may take up
++STRING_DT = 2e-3                     # how closely a belt's swing is followed,
++STRING_BEFORE, STRING_AFTER = 400, 102    # and how long before and after a
++#                                      record's middle, steps
++
++
++class Machine:
++    """What printer.cfg says. sign: +-1, motor cycles against belt travel.
++    origin: x, y where the cycles are counted from. Currents A, SI else."""
++    def __init__(self, rotation_distance, sign, origin, run, hold, r, l, km,
++                 teeth=20, limits=(12., 240.), accel=5000., travel=200.):
++        self.cycle = rotation_distance / ELECTRICAL       # mm
++        self.radian = TAU / self.cycle                    # motor rad per mm
++        self.sign, self.origin, self.teeth = sign, origin, teeth
++        self.run, self.hold, self.r, self.l, self.km = run, hold, r, l, km
++        self.limits, self.accel, self.travel = limits, accel, travel
++        self.ke = km / ELECTRICAL                         # V per motor rad/s
++        self.force = km * 1e3 / (rotation_distance / TAU)     # N per A
++        self.pitch = teeth / float(ELECTRICAL)            # teeth per cycle
++
++
++# ---- The walls
++def walls(machine, speeds, places, seconds=1.05, angles=(45, -45, 0, 90)):
++    """[(x0, y0, x1, y1, speed)], both ways in turn"""
++    out = []
++    low, high = machine.limits
++    for ip, place in enumerate(places):
++        for v in speeds:
++            for a in angles:
++                k = len(out) + 1
++                sign = 1 if (k + ip + k // 4) % 2 else -1
++                way = [sign * f(math.radians(a)) for f in (math.cos, math.sin)]
++                half = (v * seconds + v * v / machine.accel) / 2.
++                mid = [min(max(c, low + abs(u) * half), high - abs(u) * half)
++                       for c, u in zip(place, way)]
++                out.append(tuple([c - u * half for c, u in zip(mid, way)]
++                                 + [c + u * half for c, u in zip(mid, way)]
++                                 + [v]))
++    return out
++
++
++def crawl(machine, speeds=(4., 8.), cycles=16):
++    """One motor at a time, belt speeds in mm/s: too slow for the motor's own
++    voltage, so that what the voltage does with the angle is the sensors'"""
++    x, y = machine.origin
++    out = []
++    for u in speeds:
++        for side in (1, -1):
++            d = cycles * machine.cycle / 2. + u * .1
++            out.append((x, y, x + d, y + side * d, u / math.sqrt(2.)))
++    return out
++
++
++def notes(machine, p, rows=(58., 100., 142., 184., 226.), off=(-.025, .025),
++          seconds=1.25):
++    """Walls along X where the free length of the belts swings most, from
++    what a fit knows of it (p: its physical()); as long as there is room"""
++    wave = .5 * (p["spA"] + p["spB"]) * Fit.wave(p) * 1e3
++    out = []
++    for i, y in enumerate(rows):
++        for o in off if len(off) != len(rows) else (off[i],):
++            v = min(wave / (p["spL"] + y) * (1 + o), 260.)
++            half = min(v * seconds + v * v / machine.accel,
++                       machine.limits[1] - machine.limits[0]) / 2.
++            x, s = sum(machine.limits) / 2., (-1) ** len(out)
++            out.append((x - s * half, y, x + s * half, y, v))
++    return out
++
++
++# ---- Geometry of a record
++def hann(dw):
++    """What a line dw (rad/s) away leaves in a record"""
++    n = dw * BLOCK / CONTROL_HZ / TAU
++    n = np.where(np.abs(np.abs(n) - 1) < 1e-6, n + 2e-6, n)
++    return np.sinc(n) / (1 - n * n)
++
++
++def geometry(machine, cycle, speed):
++    """Phase and speed (rad, rad/s) of every line in every record, by the
++    commands"""
++    belt, rate, t = cycle * machine.sign, speed * machine.sign, machine.pitch
++    of = {"A": (t * belt[:, 0], t * rate[:, 0]),
++          "B": (t * belt[:, 1], t * rate[:, 1]),
++          "X": (t * belt.sum(1) / 2, t * rate.sum(1) / 2),
++          "a": (cycle[:, 0] / ELECTRICAL, speed[:, 0] / ELECTRICAL),
++          "b": (cycle[:, 1] / ELECTRICAL, speed[:, 1] / ELECTRICAL)}
++    return (np.array([TAU * n * of[s][0] for s, n in LINES]).T,
++            np.array([n * of[s][1] for s, n in LINES]).T)
++
++
++def shifts(machine, speed, holding):
++    """How the phases move with toolhead friction X, Y (A) and the motors'
++    drag (A per rad/s), which hold the rotors back; with the play of the belt
++    teeth (cycles), which lean on the other flank when the belt turns round;
++    with friction X times the belts' stretch, which holds the toolhead back;
++    and with the belts' creep on the X idlers (cycles)"""
++    sign, v = machine.sign, speed * machine.sign
++    load = [np.clip((v[:, 0] + s * v[:, 1]) / 16, -1, 1) for s in (1, -1)]
++    zero = np.zeros(len(v))
++    rotor = [[-load[0] / holding[:, k], (2 * k - 1) * load[1] / holding[:, k],
++              -v[:, k] / holding[:, k]] for k in (0, 1)]
++    out = []
++    for s, n in LINES:
++        k, t = int(s in "bB"), n * machine.pitch
++        if s in "ab":
++            row = ([sign[k] * n / float(ELECTRICAL) * g for g in rotor[k]]
++                   + [zero, zero, zero])
++        elif s == "X":
++            row = ([t * (g + h) / 2 for g, h in zip(*rotor)]
++                   + [zero, -t * load[0], TAU * t + zero])
++        else:
++            row = ([t * g for g in rotor[k]]
++                   + [TAU * t * .5 * np.clip(v[:, k] / 8, -1, 1), zero, zero])
++        out.append(row)
++    return np.array(out).transpose(2, 0, 1)
++
++
++def string(length, rate, phase, speed, loss, first=0.):
++    """Answer of the free length of a belt, a string whose waves run at speed
++    (m/s), to a pull of 1 at every tooth, turning with the teeth; rate, phase:
++    teeth in rad/s, rad; first: phase of the pull where theirs is 0. Per record
++    over time, as span_setup() in src/c5_mclib.c"""
++    note = math.pi * speed * 1e3 / length
++    end = note ** 2 / (note ** 2 - rate ** 2 + 2j * loss * note * rate)
++    way = np.where(rate < 0, -1., 1.)
++    for i in range(1, rate.shape[1]):
++        still = rate[:, i] == 0
++        way[still, i] = way[still, i - 1]
++    turned = np.diff(phase, axis=1, prepend=phase[:, :1])
++    keep = np.exp(STRING_DT * note * (
++        -loss + 1j * way * (1 - loss * loss / 2)) - 1j * turned)
++    # what still rings when the belt turns round goes on as it was
++    back = np.exp(-2j * (phase + first))
++    out = np.empty(rate.shape, complex)
++    rings = np.zeros(len(rate), complex)
++    for i in range(rate.shape[1]):
++        if i:
++            rings = rings + end[:, i - 1] - end[:, i]
++            turns = way[:, i] != way[:, i - 1]
++            rings = np.where(turns, np.conj(rings) * back[:, i], rings)
++            rings = rings * keep[:, i]
++        out[:, i] = end[:, i] + rings
++    return out
++
++
++# ---- What was measured
++class Records:
++    """One pass of walls. clock: middle of each record (s). head: per record
++    cycle, speed, quadrature, seen, holding, each for both motors. lines: per
++    record and line current and swing (re, im) of both motors. accel: mm/s^2.
++    sensors: the corrections the mainboard used. path: (t, belt A, belt B),
++    commanded, mm from the origin."""
++    def __init__(self, machine, clock, head, lines, accel_t, accel, sensors,
++                 path, highpass=TAU * 4.):
++        self.cycle, self.speed = head[:, 0:2], head[:, 2:4]
++        self.quadrature, self.holding = head[:, 4:6], head[:, 8:10]
++        self.sensors, self.waves = sensors, None
++        self.phase, self.rate = geometry(machine, self.cycle, self.speed)
++        self.move = shifts(machine, self.speed, self.holding)
++        # take back the mainboard's high-pass, average and delay
++        w = np.where(self.rate == 0, 1e-3, self.rate)
++        undo = ((1 + highpass / 1j / w) * np.exp(1j * w * LINE_LATE) * 4
++                * np.sin(w / 2 / CONTROL_HZ) / np.sin(2 * w / CONTROL_HZ))
++        undo = undo[:, :, None]
++        self.current = (lines[:, :, [0, 2]] + 1j * lines[:, :, [1, 3]]) * undo
++        self.swing = (lines[:, :, [4, 6]] + 1j * lines[:, :, [5, 7]]) * undo
++        half = BLOCK / CONTROL_HZ / 2
++        self.accel = np.zeros((len(clock), len(LINES), 2), complex)
++        if accel_t is not None:
++            for b, middle in enumerate(clock):
++                cut = slice(*np.searchsorted(accel_t,
++                                             (middle - half, middle + half)))
++                t = accel_t[cut] - middle
++                w = 1 + np.cos(math.pi * t / half)
++                a = accel[cut, :2] - accel[cut, :2].mean(0)
++                turn = np.exp(-1j * (self.phase[b][None]
++                                     + t[:, None] * self.rate[b][None]))
++                self.accel[b] = (turn.T @ (w[:, None] * a)) * 2 / w.sum()
++        # the walls' history, for the belts' own swing
++        if path is not None:
++            grid = clock[:, None] + STRING_DT * np.arange(-STRING_BEFORE,
++                                                          STRING_AFTER + 1)
++            a, b = (np.interp(grid, path[0], q) for q in path[1:3])
++            self.y = (a - b) / 2 + machine.origin[1]
++            turn = TAU * machine.pitch / machine.cycle
++            self.teeth = []
++            for k, q in enumerate((a, b)):
++                phase = q * turn
++                phase += np.angle(np.mean(np.exp(1j * (
++                    self.phase[:, 6 * k] - phase[:, STRING_BEFORE]))))
++                self.teeth.append((np.gradient(phase, STRING_DT, axis=1),
++                                   phase))
++
++
++def friction(machine, rec):
++    """Toolhead friction X, Y and the motors' own drag as motor current: the
++    load holds the rotors back, which the back-EMF shows as an angle. An error
++    of the winding's resistance shows too, but fades with speed"""
++    w, v = rec.speed, rec.speed * machine.sign
++    load = [np.sign(np.round((v[:, 0] + s * v[:, 1]) / 40)) for s in (1, -1)]
++    rows, y = [], []
++    for k in (0, 1):
++        m, s = np.abs(w[:, k]) > 60, machine.sign[k]
++        y.append(s * machine.run * rec.quadrature[m, k] / w[m, k])
++        rows.append(np.array([
++            load[0][m], load[1][m] * (1 - 2 * k), v[m, k],
++            s * 100 / w[m, k] * (k == 0), s * 100 / w[m, k] * (k == 1)]).T)
++    c = np.linalg.lstsq(np.concatenate(rows), np.concatenate(y),
++                        rcond=None)[0]
++    return dict(friction_x=max(c[0], .005), friction_y=max(c[1], .005),
++                drag=max(0., c[2]))
++
++
++def sensor_volts(machine, k, turn, current):
++    """What errors of motor k's current sensors and of the bridge look like:
++    (line, for the wave itself, for its mirror image, in the pull) per unit of
++    offset a, offset b, gain and dead time; volts as rotor speed"""
++    ke, r, l = machine.ke, machine.r, machine.l
++    first = 9 + len(RIPPLE) * k
++    one, two, four = (first + RIPPLE.index(ELECTRICAL * h) for h in (1, 2, 4))
++    return ((one, r / ke, r / ke, 1., 1.),
++            (one, -1j * r / ke, 1j * r / ke, -1j, 1j),
++            (two, (1j * r - l * turn) / ke * current,
++             (-1j * r - l * turn) / ke * current, 1j * current, -1j * current),
++            (four, 1j / ke, -1j / ke, 0., 0.))
++
++
++# Weaker ripple (A) moves the nozzle less than .2 um at any speed; the faster
++# it is, the less the toolhead follows
++WEAK = 3e-4
++# The bridge's lost volts follow the signs of both phase currents: of 1 V this
++# much turns up across the current at four waves per motor cycle
++DEAD_FOURTH = .68
++SENSORS = ("offset_a", "offset_b", "gain", "dead_time")
++
++
++def sensors(machine, rec):
++    """Errors of the current sensors and the bridge from crawl(): what grows
++    with speed is the rotor's own swing. So slow the lines leak into each
++    other"""
++    out = []
++    orders = (1, 2, 3, 4)
++    for k in (0, 1):
++        use = np.nonzero(np.abs(rec.speed[:, k]) > 8.)[0]
++        first = 9 + len(RIPPLE) * k
++        line = [first + RIPPLE.index(ELECTRICAL * h) for h in orders]
++        w, f = rec.rate[use][:, line], rec.phase[use][:, line]
++        seen = sensor_volts(machine, k, rec.speed[use, k], machine.run)
++        rows, y = [], []
++        for g in range(len(orders)):
++            here, at = w[:, g:g + 1], f[:, g:g + 1]
++            near = hann(w - here) * np.exp(1j * (f - at))
++            far = hann(w + here) * np.exp(-1j * (f + at))
++            col = np.zeros((len(use), 4 + 2 * len(orders)), complex)
++            for j, (m, v, v_, _, _) in enumerate(seen):
++                m = line.index(m)
++                col[:, j] = v * near[:, m] + v_ * far[:, m]
++            for m in range(len(orders)):
++                u = rec.speed[use, k] / 16.
++                col[:, 4 + 2 * m] = u * (near[:, m] + far[:, m])
++                col[:, 5 + 2 * m] = 1j * u * (near[:, m] - far[:, m])
++            rows.append(col)
++            y.append(rec.swing[use, line[g], k] * machine.sign[k])
++        rows, y = np.concatenate(rows), np.concatenate(y)
++        c = np.linalg.lstsq(np.concatenate([rows.real, rows.imag]),
++                            np.concatenate([y.real, y.imag]), rcond=None)[0]
++        c[3] /= -DEAD_FOURTH
++        out.append({n: rec.sensors[k][n] + float(v)
++                    for n, v in zip(SENSORS, c)})
++    return out
++
++
++# ---- The fit
++class Part:
++    """The equations of one pass that are worth using"""
++    def __init__(self, machine, rec, drag, number, hz=(20., 135., 190.)):
++        self.rec, self.number = rec, number
++        v = rec.speed * machine.sign
++        moves = [np.abs(v[:, 0] + s * v[:, 1]) / 2 > 25 for s in (1, -1)]
++        rows = []
++        for b in range(len(v)):
++            used = []
++            for i, (s, _) in enumerate(LINES):
++                w = abs(rec.rate[b, i])
++                if (not hz[0] < w / TAU < (hz[1] if s in "AXB" else hz[2])
++                    or any(abs(w - u) < 2. for u in used)):
++                    continue
++                used.append(w)
++                rows += [(b, i, a) for a in (0, 1) if moves[a][b]]
++        self.b, self.i, self.a = b, i, a = np.array(rows).T
++        self.w = w = rec.rate[b, i]
++        at = rec.cycle[b] * machine.sign * machine.cycle
++        self.xy = np.array([at.sum(1), at[:, 0] - at[:, 1]]).T / 2 / 130
++        rate, phase = rec.rate[b], rec.phase[b]
++        here = rec.phase[b, i][:, None]
++        turns = np.abs(rate) > 8
++        # what every line leaves at this row's frequency, and what its mirror
++        # image does
++        self.near = (hann(rate - w[:, None]) * np.exp(1j * (phase - here))
++                     * turns)
++        self.far = (hann(rate + w[:, None]) * np.exp(-1j * (phase + here))
++                    * turns)
++        self.q = (rec.swing[b, i] * np.exp(.5j * w / CONTROL_HZ)[:, None]
++                  / (1j * w[:, None]))
++        self.pull = rec.current[b, i]
++        self.pos = -rec.accel[b, i, a] / w ** 2 * machine.radian
++        self.holding = rec.holding[b]
++        self.sign = np.where(a == 0, 1., -1.)
++        self.half = np.array([.5 * np.ones(len(b)), .5 * self.sign])
++        self.move = rec.move[b][:, :, [0, 1, 3, 4, 5]]
++        self.drag = rec.move[b][:, :, 2] * drag
++        self.axis_speed = (np.abs(v[b, 0] + self.sign * v[b, 1]) / 2
++                           / machine.radian)
++        self.robust = np.ones((len(b), 2))
++        self.beat, self.turned = np.zeros(len(b), complex), None
++        self.beaten = None
++        # turns a belt's swing over a record's time into the rows close to
++        # its frequency, like near, and far
++        t = STRING_DT * np.arange(-STRING_AFTER, STRING_AFTER + 1)
++        t0 = BLOCK / CONTROL_HZ / 2
++        win = 1 + np.cos(math.pi * np.clip(t / t0, -1, 1))
++        win /= win.sum()
++        self.string = {}
++        for k in (0, 1):
++            for n in (1, 2):
++                m = 6 * k + n - 1
++                for side in (1, -1):
++                    off = side * rate[:, m] - w
++                    use = np.nonzero(turns[:, m] & (np.abs(off) < 100))[0]
++                    f = side * phase[use, m] - here[use, 0]
++                    self.string[k, n, side] = (use, win * np.exp(
++                        1j * (off[use, None] * t + f[:, None])))
++        self.swung = None
++
++
++class Fit:
++    # moving mass kg, resonance Hz, belt tension N, loss, how much stiffer
++    # towards +X and +Y (share per 130 mm), the toolhead's own mode: share of
++    # the mass, Hz; accelerometer late s, rotor kg m^2, friction A, play of the
++    # teeth and creep of the belts on the X idlers in cycles, how much later
++    # the other passes' accelerometer clocks are, s; the belts' free length as
++    # strings: speed of their waves against what tension and weight give,
++    # length at Y0 mm, damping, and how far the teeth's play shifts what shakes
++    # them (cycles). Expected, how far off that may be, and of what
++    # kind (1: a factor), and how far things drift from day to day.
++    TABLE = (
++        ("Mx", .7, .35, 1, .005), ("My", .9, .35, 1, .005),
++        ("fx", 62., .2, 1, .015), ("fy", 66., .2, 1, .015),
++        ("T", 11., .5, 1, .07), ("zx", .07, .6, 1, .15),
++        ("zy", .07, .6, 1, .15), ("kxx", 0., .06, 0, .01),
++        ("kxy", 0., .06, 0, .01), ("kyx", 0., .06, 0, .01),
++        ("kyy", 0., .06, 0, .01), ("mx", .1, .6, 1, .03),
++        ("my", .1, .6, 1, .03), ("tx", 145., .2, 1, .01),
++        ("ty", 145., .2, 1, .01), ("late", 5e-4, 2e-4, 0, 7e-5),
++        ("J", 7.5e-6, .15, 1, .005), ("fricx", .04, .1, 1, .08),
++        ("fricy", .04, .1, 1, .08), ("flank", 0., .05, 0, .003),
++        ("creep", 0., 1e-6, 0, .06), ("late1", 0., 7e-5, 0, 7e-5),
++        ("late2", 0., 7e-5, 0, 7e-5), ("spA", 1., .02, 1, .002),
++        ("spB", 1., .02, 1, .002), ("spL", 100., .3, 1, .002),
++        ("spz", .02, .4, 1, .1), ("spf", 0., .05, 0, .003))
++    NAMES = [t[0] for t in TABLE]
++
++    def __init__(self, machine, records, friction=None, before=None,
++                 guess=None, say=lambda text: None):
++        """before: state()["known"] of an earlier calibration; then only what
++        drifts is looked for. guess: found() of a fit of some of these
++        records"""
++        self.machine, self.before, self.say = machine, before, say
++        self.mean, self.spread, kind, drift = (
++            np.array([t[j] for t in self.TABLE], float) for j in range(1, 5))
++        self.factor = kind > 0
++        at = self.NAMES.index
++        if before:
++            old = np.array(before["frame"])
++            keep = [n not in ("creep", "late1", "late2") for n in self.NAMES]
++            self.mean = np.where(keep, old, self.mean)
++            self.spread = drift
++            self.drag = before["drag"]
++        else:
++            self.mean[at("fricx")] = friction["friction_x"]
++            self.mean[at("fricy")] = friction["friction_y"]
++            self.drag = friction["drag"]
++        self.parts = [Part(machine, r, self.drag, i)
++                      for i, r in enumerate(records)]
++        self.reference = before["sensors"] if before else records[0].sensors
++        # (line, belt); a motor's ripple belongs to its belt
++        self.keys = [(m, k) for m, (s, n) in enumerate(LINES) for k in (0, 1)
++                     if not (s in "Aa" and k or s in "Bb" and not k)]
++        self.count = 2 * len(self.keys)
++        self.start = np.zeros(self.count + 16)
++        if before:
++            c = np.array(before["c"])
++            self.start[:self.count] = c[:self.count]
++            self.start[-8:] = c[-8:]
++        self.key_line = np.array([m for m, _ in self.keys])
++        self.key_belt = np.array([k for _, k in self.keys])
++        kind = [LINES[m][0] for m, _ in self.keys]
++        self.key_motor = np.array([s in "ab" for s in kind])
++        self.key_idler = np.array([s == "X" for s in kind])
++        self.key_teeth = np.array([LINES[m][1] * machine.pitch * (s in "AXB")
++                                   for (m, _), s in zip(self.keys, kind)])
++        self.expected = self._expected()
++        self.x, self.c = np.zeros(len(self.NAMES)), self.start
++        self.strings, self.misfit = bool(before or guess), 0.
++        if guess:
++            self.x, self.c, self.mean, self.spread = guess
++            self._tie()
++
++    def _expected(self):
++        """How big each linear unknown may be"""
++        size = []
++        for m, _ in self.keys:
++            s, n = LINES[m]
++            if s in "AXB":
++                size.append({1: 1.5e-2, 2: 4e-3, 3: 2e-3}[n])
++            else:
++                size.append(5e-3 if n % ELECTRICAL else 5e-2)
++        if self.before is None:
++            return np.concatenate([
++                np.repeat(size, 2), [1.5e-3, 1.5e-3, 1e-3, 5e-3] * 2,
++                [.5, .5, .01, .01] * 2])
++        c = self.start[:self.count].reshape(-1, 2)
++        size = np.hypot(c[:, 0], c[:, 1])
++        size = np.where(self.key_motor, .01 * size + 1e-4, .02 * size + 1.5e-4)
++        return np.concatenate([
++            np.repeat(size, 2), [1e-4, 1e-4, 3e-5, 1e-3] * 2,
++            np.maximum(.03 * np.abs(self.start[-8:]),
++                       [.003, .003, 3e-5, 3e-5] * 2)])
++
++    def _tie(self):
++        """A string takes up belt with the square of its swing, too, at twice
++        the pace: no more than its swing allows. Left free, that would stand in
++        for whatever else shakes the toolhead there"""
++        if self.before is None:
++            for k in (-8, -4):
++                swing = np.hypot(*self.c[k:][:2])
++                self.expected[k:][2:4] = max(1e-4, STRING_SQUARE * swing ** 2)
++
++    def value(self, x):
++        size = x * self.spread
++        return np.where(self.factor, self.mean * np.exp(size * self.factor),
++                        self.mean + size)
++
++    def physical(self, x=None):
++        x = self.x if x is None else x
++        return dict(zip(self.NAMES, [float(v) for v in self.value(x)]))
++
++    @staticmethod
++    def wave(p):
++        return math.sqrt(p["T"] / BELT_WEIGHT)
++
++    # The machine's answer
++    def frame(self, p, w, a, xy):
++        """Stretch of the belts and answer of the toolhead's mass of axis a at
++        w, motor rad per A of pull"""
++        def of(name):
++            return np.where(a == 0, p[name + "x"], p[name + "y"])
++        mass, f0 = of("M"), TAU * of("f")
++        stiff = (1 + np.where(a == 0, p["kxx"], p["kyx"]) * xy[:, 0]
++                 + np.where(a == 0, p["kxy"], p["kyy"]) * xy[:, 1])
++        scale = 2 * self.machine.force * self.machine.radian * 1e3 / mass
++        stretch = scale / f0 ** 2 / stiff / (1 + 1j * of("z") * w / f0)
++        r = (w / TAU / of("t")) ** 2
++        own = of("m")
++        return stretch, scale / w ** 2 / (1 - own + own / (
++            1 - r + .1j * np.sqrt(r) * np.sign(w)))
++
++    def moved(self, p):
++        k = 2 * self.machine.force * self.machine.radian * 1e3
++        return np.array([p["fricx"], p["fricy"], p["flank"], p["fricx"] * k
++                         / (p["Mx"] * (TAU * p["fx"]) ** 2), p["creep"]])
++
++    def _turned(self, p, part):
++        """The lines' waves in each row, times each belt's share of it"""
++        moved = tuple(self.moved(p))
++        if part.turned is None or part.turned[0] != moved:
++            turn = np.exp(1j * (part.move @ moved + part.drag))
++            half = part.half[self.key_belt].T
++            part.turned = (
++                moved, half * (part.near * turn)[:, self.key_line],
++                half * (part.far * np.conj(turn))[:, self.key_line], {})
++        return part.turned[1:]
++
++    def _sums(self, p, part, c):
++        """What lines of size c make of ripple, of teeth, and of the slopes of
++        the teeth of pulleys and idlers. Teeth climbing in or out push along
++        the belt too: tension times the slope of the length error, on the
++        rotor (pulley) or the toolhead (idler)"""
++        near, far, known = self._turned(p, part)
++        key = c.tobytes()
++        if key not in known:
++            if len(known) > 3:
++                known.clear()
++            z = c[:self.count:2] + 1j * c[1:self.count:2]
++            sign = np.array(self.machine.sign)[self.key_belt]
++            motor, idler = self.key_motor, self.key_idler
++            pulley = ~(motor | idler)
++            slope = -1j * self.key_teeth
++            known[key] = [
++                near[:, use] @ (by * z)[use] + far[:, use] @ np.conj(by * z)[
++                    use] for use, by in ((motor, sign), (~motor, 1. + 0 * z),
++                                         (pulley, slope), (idler, slope))]
++        return known[key]
++
++    def system(self, x, c=None):
++        """Per part [equations (belts, toolhead), unknowns], right-hand sides,
++        what makes them equally certain, and how strongly the rotors answer.
++        With c: no unknowns, but what c leaves of the right-hand sides"""
++        p = self.physical(x)
++        return [self._part(p, part, c) for part in self.parts]
++
++    def _part(self, p, part, c):
++        machine, w, on_x = self.machine, part.w, part.a == 0
++        n, count = len(w), self.count
++        stretch, inertia = self.frame(p, w, part.a, part.xy)
++        both = stretch - inertia
++        stiff = part.holding - (w[:, None] ** 2) / (
++            machine.km * ELECTRICAL / p["J"])
++        half = part.half
++        rotor = (half * part.q.T).sum(0)
++        pull = (half * (part.pull - stiff * part.q).T).sum(0) + part.beat
++        late = p["late"] + (p["late%d" % part.number] if part.number else 0.)
++        y = np.array([rotor - both * pull,
++                      part.pos * np.exp(1j * w * late) + inertia * pull])
++        cam = p["T"] / machine.force
++
++        def pushes(c):
++            ripple, _, pulley, idler = self._sums(p, part, c)
++            return ripple + cam * (pulley + on_x * idler)
++        white = self._certain(machine, part, stretch, both, inertia, stiff,
++                              pull + pushes(self.c),
++                              self._sums(p, part, self.c)[0])
++        extra = np.zeros((2, n, 16), complex)
++        for k in (0, 1):
++            hs = half[k] * machine.sign[k]
++            turned = part.rec.rate[part.b, 9 + len(RIPPLE) * k + 1]
++            seen = sensor_volts(machine, k, turned, machine.run)
++            for s, (m, v, v_, i, i_m) in enumerate(seen):
++                col = 0.
++                for volt, amp, wave in ((v, i, part.near[:, m]),
++                                        (v_, i_m, part.far[:, m])):
++                    swing = volt / (1j * w)
++                    pulled = (stiff[:, k] * swing + amp) * hs * wave
++                    col = col + np.array([hs * swing * wave + both * pulled,
++                                          -inertia * pulled])
++                extra[:, :, 4 * k + s] = col
++                if s < 3:
++                    y = y - col * (self.reference[k][SENSORS[s]]
++                                   - part.rec.sensors[k][SENSORS[s]])
++        if self.strings:
++            extra[0, :, 8:] = self._swings(p, part)
++        answer = np.abs(1 + both * stiff.mean(1))
++        if c is not None:
++            ripple, teeth, pulley, idler = self._sums(p, part, c)
++            y = y - extra @ c[count:]
++            y[0] -= both * (ripple + cam * pulley) - teeth - (
++                inertia * cam * on_x * idler)
++            y[1] += inertia * pushes(c)
++            return None, self._whiten(white, y), white, answer
++        near, far = self._turned(p, part)[:2]
++        cols = np.empty((2, n, count + 16), complex)
++        cols[:, :, count:] = extra
++        sign = np.array(machine.sign)[self.key_belt]
++        motor, idler = self.key_motor, self.key_idler
++        b_, i_, on = both[:, None], inertia[:, None], on_x[:, None]
++        for wave, turn, at in ((near, -1j, 0), (far, 1j, 1)):
++            slope = turn * cam * self.key_teeth
++            push = np.where(motor, sign, np.where(idler, slope * on, slope))
++            cols[0, :, at:count:2] = wave * np.where(motor, sign * b_, np.where(
++                idler, -1 - i_ * push, -1 + b_ * push))
++            cols[1, :, at:count:2] = -wave * i_ * push
++        first = cols[:, :, 0:count:2].copy()
++        cols[:, :, 0:count:2] += cols[:, :, 1:count:2]
++        cols[:, :, 1:count:2] = 1j * (first - cols[:, :, 1:count:2])
++        return self._whiten(white, cols), self._whiten(white, y), white, answer
++
++    def _swings(self, p, part, key=None):
++        """Columns of what the swinging strings take from belt A at one and
++        two waves per tooth, and from B (rad times cycles of length)"""
++        # which phase the pull has, only counts where the belt turns round
++        first = [round(math.atan2(self.c[k + 1], self.c[k]), 1)
++                 for k in (-8, -4)]
++        key = (p["spA"], p["spB"], p["spL"], p["spz"], p["T"], *first)
++        if part.swung is None or part.swung[0] != key:
++            cols, rec = [], part.rec
++            length = p["spL"] + rec.y
++            cut = slice(-2 * STRING_AFTER - 1, None)
++            for k, name in enumerate(("spA", "spB")):
++                a = string(length, *rec.teeth[k], p[name] * self.wave(p),
++                           p["spz"], first[k])[:, cut]
++                for n in (1, 2):
++                    all_ = a ** n * self.machine.cycle / length[:, cut]
++                    g, f = np.zeros((2, len(part.b)), complex)
++                    use, turn = part.string[k, n, 1]
++                    g[use] = (turn * all_[part.b[use]]).sum(1)
++                    use, turn = part.string[k, n, -1]
++                    f[use] = (turn * np.conj(all_[part.b[use]])).sum(1)
++                    cols += [-part.half[k] * (g + f),
++                             -part.half[k] * 1j * (g - f)]
++            part.swung = (key, np.array(cols).T)
++        # the teeth shake them a little earlier or later when friction holds
++        # the rotors back and when the belt turns round
++        out = part.swung[1].copy()
++        for k in (0, 1):
++            m = 6 * k
++            f = (part.move[:, m, :2] @ np.array([p["fricx"], p["fricy"]])
++                 + part.drag[:, m] + part.move[:, m, 2] * p["spf"])
++            c, s = np.cos(f), np.sin(f)
++            for i in (0, 2):
++                g, h = out[:, 4 * k + i].copy(), out[:, 4 * k + i + 1].copy()
++                if i:
++                    c, s = np.cos(2 * f), np.sin(2 * f)
++                out[:, 4 * k + i] = c * g + s * h
++                out[:, 4 * k + i + 1] = c * h - s * g
++        return out
++
++    @staticmethod
++    def _certain(machine, part, stretch, both, inertia, stiff, total, ripple):
++        """What noise and the model's own error do to both equations"""
++        w = part.w
++        speed = .06 / np.abs(w)
++        load = 2.5e-4 * np.sqrt(np.clip(part.axis_speed, 10, None) / 50)
++        place = 2. / w ** 2 * machine.radian
++        km, zero = stiff.mean(1), 0 * inertia
++        v = np.array([
++            (speed * .7 * (1 + both * km), -speed * .7 * inertia * km),
++            (1.05e-4 * both, -1.05e-4 * inertia),
++            (load * inertia, load * inertia),
++            (1.5e-4 + zero, zero), (zero, place + zero),
++            (.015 * stretch * total, zero),
++            (.01 * both * ripple, -.01 * inertia * ripple),
++            (.015 * inertia * total, .015 * inertia * total)])
++        s11 = np.sum(abs(v[:, 0]) ** 2, 0)
++        s22 = np.sum(abs(v[:, 1]) ** 2, 0)
++        s12 = np.sum(v[:, 0] * np.conj(v[:, 1]), 0)
++        l11 = np.sqrt(s11)
++        l21 = np.conj(s12) / l11
++        l22 = np.sqrt(np.maximum(s22 - abs(l21) ** 2, 1e-3 * s22))
++        return (part.robust[:, 0] / l11, l21 / l11, part.robust[:, 1] / l22)
++
++    @staticmethod
++    def _whiten(white, z):
++        first, across, second = white
++        if z.ndim == 3:
++            first, across, second = (q[:, None] for q in white)
++        return np.concatenate([z[0] * first, (z[1] - across * z[0]) * second])
++
++    def solve(self, x):
++        """The lines that go best with x"""
++        sys_ = self.system(x)
++        a = np.concatenate([s[0] for s in sys_])
++        y = np.concatenate([s[1] for s in sys_]) - a @ self.start
++        a = a * self.expected
++        n = (a.conj().T @ a).real
++        n[np.diag_indices_from(n)] += 1
++        inverse = np.linalg.inv(n)
++        c = inverse @ (a.conj().T @ y).real
++        return (self.start + c * self.expected, a, y - a @ c, inverse, c,
++                self.doubt(sys_))
++
++    def left_over(self, x, c):
++        """The same with given lines, and doubt()"""
++        sys_ = self.system(x, c)
++        return np.concatenate([q[1] for q in sys_]), self.doubt(sys_)
++
++    @staticmethod
++    def doubt(system):
++        """What else counts in the likelihood of what was seen, given x: how
++        uncertain the equations are, and how strongly the rotors answer to
++        what isn't known. Without that, a frame with little loss would explain
++        noise best"""
++        return -2 * sum(np.sum(np.log(q[2][0] * q[2][2] * q[3]))
++                        for q in system)
++
++    def improve(self, x, steps):
++        """Gauss-Newton on what is left when the lines follow along (variable
++        projection)"""
++        def total(got, x):
++            return (np.sum(np.abs(got[2]) ** 2) + np.sum(got[4] ** 2)
++                    + np.sum(x ** 2) + scale * got[5])
++        got = self.solve(x)
++        scale = np.mean(np.abs(got[2]) ** 2)
++        cost, sure = total(got, x), None
++        for _ in range(steps):
++            c, a, r, inverse = got[:4]
++            slope = np.empty((len(r), len(x)), complex)
++            doubt = np.empty(len(x))
++            r0, d0 = self.left_over(x, c)
++            for i in range(len(x)):
++                dx = np.zeros(len(x))
++                dx[i] = 1e-3
++                r1, d1 = self.left_over(x + dx, c)
++                slope[:, i], doubt[i] = (r1 - r0) / 1e-3, (d1 - d0) / 1e-3
++            across = (a.conj().T @ slope).real
++            n = ((slope.conj().T @ slope).real - across.T @ inverse @ across
++                 + np.eye(len(x)))
++            g = (slope.conj().T @ r0).real + x + .5 * scale * doubt
++            self.cov = np.linalg.inv(n)
++            sure = np.sqrt(np.diag(self.cov))
++            for damp in (0., 1., 10., 100.):
++                new = np.clip(x - np.linalg.solve(
++                    n + damp * np.diag(np.diag(n)), g), -3, 3)
++                other = self.solve(new)
++                now = total(other, new)
++                if now < cost:
++                    break
++            else:
++                break
++            done = np.max(np.abs(new - x)) < .01 or cost - now < 1e-4 * cost
++            x, cost, got = new, now, other
++            if done:
++                break
++        self.x, self.c, self.sure = x, got[0], sure
++        return x, got[2]
++
++    def found(self):
++        return self.x, self.c, self.mean, self.spread
++
++    def run(self, rounds=3, steps=5):
++        x = self.x if self.strings else self.seek(self.x)
++        self.c = self.solve(x)[0]
++        self.beats(x)
++        for turn in range(rounds):
++            if self.before and not turn or not self.strings and turn:
++                x = self.scan(x)
++            x, r = self.improve(x, steps)
++            self._tie()
++            self.beats(x)
++            i, all_ = 0, []
++            for part in self.parts:
++                k = len(part.w)
++                e = np.abs(r[i:i + 2 * k].reshape(2, k).T) / part.robust
++                all_.append(np.minimum(e.reshape(-1), 10.) ** 2)
++                size = np.maximum(np.median(e, 0), .3)
++                part.robust = 1 / np.sqrt(1 + (e / (3 * size)) ** 2)
++                i += 2 * k
++                self.say("round %d, pass %d: %.2f %.2f sigma left"
++                         % (turn, part.number, *np.median(e, 0)))
++            self.misfit = float(np.mean(np.concatenate(all_)))
++        return self
++
++    def seek(self, x):
++        """The frame's resonances and masses roughly: printers differ too much
++        to get there by small steps"""
++        def cost(x):
++            got = self.solve(x)
++            return np.sum(np.abs(got[2]) ** 2) + np.sum(got[4] ** 2)
++        x = x.copy()
++        for axis in "xyx":
++            i = [self.NAMES.index("f" + axis), self.NAMES.index("M" + axis)]
++            tries = []
++            for f in np.geomspace(45., 120., 12):
++                for mass in (.45, .75, 1.2):
++                    x[i] = np.log([f, mass] / self.mean[i]) / self.spread[i]
++                    tries.append((cost(x), tuple(x[i])))
++            x[i] = min(tries)[1]
++        for name in ("fx", "fy", "Mx", "My"):
++            i = self.NAMES.index(name)
++            self.mean[i] *= math.exp(x[i] * self.spread[i])
++            x[i] = 0.
++        self.say("resonances near %.0f and %.0f Hz" % tuple(
++            self.mean[self.NAMES.index(n)] for n in ("fx", "fy")))
++        return x
++
++    @staticmethod
++    def swings(rec, sign):
++        """The rotors' swing as a sum of waves at the lines. What a record
++        shows at a line holds its neighbours too"""
++        if rec.waves is None:
++            rec.waves = np.zeros(rec.swing.shape, complex)
++            for r, (rate, phase) in enumerate(zip(rec.rate, rec.phase)):
++                use = np.nonzero((np.abs(rate) > 60.) & (np.abs(rate) < 2450.))[0]
++                w, f = rate[use], phase[use]
++                near = hann(w - w[:, None]) * np.exp(1j * (f - f[:, None]))
++                far = hann(w + w[:, None]) * np.exp(-1j * (f + f[:, None]))
++                a = np.block([[(near + far).real, (far - near).imag],
++                              [(near + far).imag, (near - far).real]])
++                y = rec.swing[r, use] / (1j * w[:, None]) * sign
++                y = np.linalg.solve(a.T @ a + 1e-3 * np.eye(len(a)),
++                                    a.T @ np.concatenate([y.real, y.imag]))
++                rec.waves[r, use] = y[:len(use)] + 1j * y[len(use):]
++        return rec.waves
++
++    def beats(self, x):
++        """A rotor that swings meets its ripple a little earlier or later.
++        What that makes of ripple and swing together, as pull"""
++        moved, lines = self.moved(self.physical(x)), self.lines(x)
++        for part in self.parts:
++            if part.beaten is None:
++                part.beaten = self._beaten(part)
++            out = 0.
++            for k, m, near, far in part.beaten:
++                ripple = (complex(lines[m][0], lines[m][1])
++                          * np.exp(1j * (part.move[:, m] @ moved))
++                          * (np.abs(part.rec.rate[part.b, m]) > 8))
++                out = out + (part.sign if k else 1.) * (
++                    ripple * near + np.conj(ripple) * far) / 2
++            part.beat = out
++
++    def _beaten(self, part):
++        """That per unit of each ripple"""
++        rec, b, w = part.rec, part.b, part.w
++        f, out = rec.phase[b, part.i], []
++        swings = self.swings(rec, self.machine.sign)
++        for k in (0, 1):
++            for h, n in enumerate(RIPPLE):
++                m = 9 + len(RIPPLE) * k + h
++                sides = np.zeros((2, len(b)), complex)
++                for side in (1, -1):
++                    s = swings[b, :, k]
++                    rate = rec.rate[b, m][:, None] + side * rec.rate[b]
++                    phase = rec.phase[b, m][:, None] + side * rec.phase[b]
++                    for to, sg in ((0, 1), (1, -1)):
++                        # only what comes near the row's frequency
++                        r, j = np.nonzero(np.abs(sg * rate - w[:, None]) < 80)
++                        z = (s if side * sg > 0 else np.conj(s))[r, j]
++                        z = z * hann(sg * rate[r, j] - w[r]) * np.exp(
++                            1j * (sg * phase[r, j] - f[r]))
++                        sides[to] += (np.bincount(r, z.real, len(b))
++                                      + 1j * np.bincount(r, z.imag, len(b)))
++                by = .5 * n / ELECTRICAL * self.machine.sign[k]
++                out.append((k, m, 1j * by * sides[0], -1j * by * sides[1]))
++        return out
++
++    def scan(self, x):
++        """Where the notes of the belts' free lengths are: the wave speed and
++        length that explain most of what is left. Their resonance is too
++        narrow to be found by small steps. After a calibration only the
++        belts' tension is new"""
++        self.c, a, r = self.solve(x)[:3]
++        whites = [q[2] for q in self.system(x)]
++        size = np.array([.5, .5, .01, .01] * 2)
++        p = self.physical(x)
++        a = a[:, :-8]
++        inverse = np.linalg.inv((a.conj().T @ a).real
++                                + np.eye(a.shape[1]))
++        # with the strings' part of the lines so far put back
++        if self.strings:
++            cols = [self._whiten(w, np.array([s, 0 * s])) for s, w in (
++                (self._swings(p, part), w)
++                for part, w in zip(self.parts, whites))]
++            r = r + np.concatenate(cols) @ self.c[-8:]
++
++        def gain(speed, length):
++            q = dict(p, spA=p["spA"] * speed, spB=p["spB"] * speed,
++                     spL=length)
++            cols = []
++            for part, white in zip(self.parts, whites):
++                s = self._swings(q, part)
++                cols.append(self._whiten(white, np.array([s, 0 * s])))
++            d = np.concatenate(cols) * size
++            d = d - a @ (inverse @ (a.conj().T @ d).real)
++            q = (d.conj().T @ r).real
++            return q @ np.linalg.solve((d.conj().T @ d).real + np.eye(8), q)
++        if self.before:
++            length = p["spL"]
++            best = max((gain(q, length), q, length)
++                       for q in 1 + .005 * np.arange(-24, 15))
++        else:
++            best = max((gain(1 + q * .02, length), 1 + q * .02, length)
++                       for q in range(-6, 7) for length in
++                       (70., 80., 90., 100., 110., 122., 135.))
++            for step, far in ((.01, 5.), (.005, 2.5)):
++                best = max((gain(best[1] + i * step, best[2] + k * far),
++                            best[1] + i * step, best[2] + k * far)
++                           for i in (-1, 0, 1) for k in (-1, 0, 1))
++        self.say("belts' notes: wave speed %+.1f %%, free length %.0f mm, "
++                 "explain %.0f" % (100 * best[1] - 100, best[2], best[0]))
++        if self.before:
++            i = self.NAMES.index("T")
++            self.mean[i], self.spread[i] = p["T"] * best[1] ** 2, .015
++        else:
++            i = [self.NAMES.index(n) for n in ("spA", "spB", "spL")]
++            self.mean[i] = p["spA"] * best[1], p["spB"] * best[1], best[2]
++            self.spread[i] = .03, .03, .08
++        x = x.copy()
++        x[i] = 0.
++        self.strings = True
++        return x
++
++    # Results
++    def lines(self, x=None):
++        """For the mainboard, [line][4]"""
++        x = self.x if x is None else x
++        creep = np.exp(1j * TAU * self.key_teeth * self.physical(x)["creep"]
++                       * self.key_idler)
++        c = self.c[:self.count].reshape(-1, 2)
++        c = (c[:, 0] + 1j * c[:, 1]) * creep
++        out = np.zeros((len(LINES), 4))
++        for (m, k), v in zip(self.keys, c):
++            j = 2 * k if LINES[m][0] in "AXB" else 0
++            out[m, j:j + 2] = v.real, v.imag
++        return out.tolist()
++
++    def sensors(self):
++        out = []
++        for k, old in enumerate(self.reference):
++            c = self.c[self.count + 4 * k:]
++            new = {n: float(old[n] + c[j])
++                   for j, n in enumerate(SENSORS[:3])}
++            out.append(dict(old, **new))
++        return out
++
++    def state(self):
++        """Everything there is to keep, as plain numbers"""
++        p, m = self.physical(), self.machine
++        k = 2 * m.force * m.radian * 1e3
++        frame = dict(
++            friction_x=p["fricx"], friction_y=p["fricy"], drag=self.drag,
++            flank=p["flank"], stretch_x=k / (p["Mx"] * (TAU * p["fx"]) ** 2),
++            tension=p["T"] / m.force, rotor_gain=m.km * ELECTRICAL / p["J"])
++        spans = [dict(span_speed=(math.pi * p[n] * self.wave(p) * 1e3
++                                  / m.cycle),
++                      span_length=(p["spL"] + m.origin[1]) / m.cycle,
++                      span_loss=p["spz"], span_flank=(
++                          TAU * m.pitch * .5 * (p["spf"] - p["flank"])))
++                 for n in ("spA", "spB")]
++        sensors, lines = self.sensors(), self.lines()
++        for (s, n), v in zip(LINES, lines):
++            # the mainboard has little time: no ripple that can't be seen
++            if s in "ab" and math.hypot(*v[:2]) < WEAK * (
++                    1. if n < 102 else 3. if n < 202 else 10.):
++                v[:] = [0.] * 4
++        return dict(frame=frame, spans=spans, sensors=sensors,
++                    lines=lines + self.c[-8:].reshape(2, 4).tolist(),
++                    known=dict(frame=self.value(self.x).tolist(),
++                               c=self.c.tolist(), sensors=sensors,
++                               drag=self.drag))
++
++
++# ---- For the mainboard
++# Damper: the share of the motor's spring it takes away, and up to which rate
++# (rad/s) it damps the rotor. A light rotor gets less, so all have the same
++# reserve against swinging up. More of either helps little and costs that.
++SETTINGS = dict(enable=1., give=.6, crossover=1700., highpass=TAU * 4,
++                lowpass=TAU * 250, max_current=.6, cycles=ELECTRICAL)
++
++
++def parameters(machine, state, start=(0, 0), **more):
++    """[(motor, index, value)] for mclib_set_absorb; enable comes last"""
++    out = []
++    for k in (0, 1):
++        p = dict(SETTINGS, teeth=machine.teeth, sign=machine.sign[k],
++                 rotor_gain=machine.km * ELECTRICAL / 7.5e-6)
++        # the mainboard counts from where the motors' angles are zero
++        home = [s * a / TAU for s, a in zip(machine.sign,
++                                            state.get("home", (0., 0.)))]
++        for part in ("frame", "spans", "sensors"):
++            if part in state:
++                p.update(state[part] if part == "frame" else state[part][k])
++        p.update(dict(damping=p["crossover"] / p["rotor_gain"]), **more)
++        p["start"] = start[k]
++        if "span_length" in p:
++            p["span_length"] -= .5 * (home[0] - home[1])
++        for i in list(range(1, len(PARAMS))) + [0]:
++            out.append((k, i, float(p.get(PARAMS[i], 0.))))
++    return out
++
++
++def counted(home, now):
++    """Motor cycles to count from so that a new homing, off by less than half
++    a cycle, finds the same teeth. home, now: motor angles (rad) at the origin
++    when calibrated and now"""
++    return tuple(int(round((a + math.remainder(b - a, TAU) - b) / TAU))
++                 for a, b in zip(home, now))

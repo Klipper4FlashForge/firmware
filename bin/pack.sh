@@ -174,11 +174,16 @@ if [ "$SLIM" = "0" ]; then
 else
     echo ">> slim: installer + payload only -- no FlashForge component is reflashed"
 fi
+# The mainboard's firmware rides beside the installer, which flashes it last.
+if [ "${VFA_MODE:-}" = flash ]; then
+    echo ">> VFA_MODE=flash: carrying mainBoardGD.hex -- this package reflashes the mainboard"
+    cp -f work/mainboard/mainBoardGD.hex work/mainboard/mainBoardGD.md5 work/stage/
+fi
 echo ">> outer payload:"
 ls -la work/stage | sed 's/^/   /'
 
 # --- 2. emit
-BASE="${MOD_NAME:-anvil}-${MOD_VER:?}"
+BASE="${MOD_NAME:-anvil}-${MOD_VER:?}${VFA_MODE:+-vfa-$VFA_MODE}"
 
 if [ "$PLAIN" = "1" ]; then
     # app_startup.sh also honours a bare /mnt/runFirmwareExe.sh: copy this

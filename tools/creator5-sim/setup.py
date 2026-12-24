@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare a desktop copy of the exact pinned firmware sources."""
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -8,7 +9,10 @@ import subprocess
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = ROOT / 'work/creator5-sim'
+# As in the build: an experimental fine-wave correction, or none. Each has a
+# tree of its own, because their patches exclude each other.
+VFA_MODE = os.environ.get('VFA_MODE', '')
+WORK = ROOT / ('work/creator5-sim' + (VFA_MODE and '-' + VFA_MODE))
 
 
 def apply_patch(tree, patch):
@@ -40,6 +44,8 @@ def prepare():
     klipper = trees['KLIPPER']
     for patch in sorted((ROOT / 'pkgs/klipper').glob('*.patch')):
         apply_patch(klipper, patch)
+    if VFA_MODE:
+        apply_patch(klipper, ROOT / f'pkgs/klipper/vfa/{VFA_MODE}.patch')
     extras = klipper / 'klippy/extras'
     for source in (ROOT / 'pkgs/klipper/payload/klipper/klippy/extras').glob('*.py'):
         shutil.copy2(source, extras / source.name)

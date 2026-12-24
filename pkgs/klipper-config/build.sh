@@ -25,6 +25,16 @@ _n=$(find "$PKG_WORK/stage$MODDIR/config" -name 'ff-*.cfg' | wc -l)
 [ -f "$PKG_WORK/stage$MODDIR/config/printer.base.cfg" ] || pkg_die \
     "klipper-config: no printer.base.cfg under $PKG_DIR/payload/config"
 
+# The experimental fine-wave correction's config, with the include added to
+# the staged copy: a plain include of a file that is not there stops klippy,
+# so the ordinary package must not name it.
+if [ -n "${VFA_MODE:-}" ]; then
+    [ -f "$PKG_DIR/vfa/$VFA_MODE.cfg" ] || pkg_die \
+        "VFA_MODE='$VFA_MODE' -- it is noflash, flash or unset"
+    pkg_stage "$PKG_DIR/vfa/$VFA_MODE.cfg" "config/ff-waves.cfg"
+    printf '\n[include ff-waves.cfg]\n' >> "$PKG_WORK/stage$MODDIR/config/printer.base.cfg"
+fi
+
 # BOTH CHAMBER CONFIGS, one per model. Named by machine rather than both
 # called printer.chamber.cfg, so one package can carry them; anvil-link-prog.sh
 # symlinks whichever the printer names into place.

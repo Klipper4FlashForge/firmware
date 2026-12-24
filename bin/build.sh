@@ -7,4 +7,5 @@ SCRIPT_DIR="$(dirname "$0")"
 "$SCRIPT_DIR/fetch-assets.sh" --stock
 "$SCRIPT_DIR/unpack.sh"
 "$SCRIPT_DIR/payload.sh"
+if [ "${VFA_MODE:-}" = flash ]; then "$SCRIPT_DIR/build-mainboard.sh"; fi
 "$SCRIPT_DIR/pack.sh" "$@"

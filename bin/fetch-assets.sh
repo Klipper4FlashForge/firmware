@@ -158,6 +158,12 @@ fi
 get "https://github.com/Klipper4FlashForge/klipper/archive/$KLIPPER_VERSION.tar.gz" \
     "$KLIPPER_TGZ" "$KLIPPER_SHA256"
 
+# Only the package that flashes the mainboard needs its source.
+if [ "${VFA_MODE:-}" = flash ]; then
+    get "https://github.com/FlashForge-C5-Modding-Group/kalico/archive/$OPENCREATOR_VERSION.tar.gz" \
+        "$OPENCREATOR_TGZ" "$OPENCREATOR_SHA256"
+fi
+
 # The Ingenic glibc toolchain -- ~203MB, shared by every recipe that compiles.
 # The condition comes from pkg_needs, the code that writes the recipe stamps,
 # rather than a second spelling that drifts.

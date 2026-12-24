@@ -184,6 +184,64 @@ else
 fi
 
 
+# ---- the mainboard's firmware, if this package carries one -------------------
+# Checked before anything is written: the tool that flashes it is FlashForge's
+# own, in the control component every stock install leaves on the printer.
+BOARD_HEX=$WORK_DIR/mainBoardGD.hex
+BOARD_NOTE=/mnt/anvil-MAINBOARD-FAILED.txt
+BOARD_DIR=''
+if [ -f "$BOARD_HEX" ]; then
+    _best=''
+    for _d in "$RUN_DIR"/control/*; do
+        [ -f "$_d/ISPCommand" ] || continue
+        _v=`basename "$_d"`
+        case "$_v" in ''|*[!0-9.]*) continue ;; esac
+        if [ -z "$_best" ] || ver_lt "$_best" "$_v"; then
+            _best=$_v
+            BOARD_DIR=$_d
+        fi
+    done
+    _why=''
+    [ -n "$BOARD_DIR" ] || _why="FlashForge's flashing tool is not on this printer."
+    ( cd "$WORK_DIR" && md5sum -s -c mainBoardGD.md5 ) ||
+        _why="The mainboard firmware in this package is damaged. Copy the package to the stick again."
+    if [ -n "$_why" ]; then
+        echo "$_why"
+        echo "Nothing was changed on the printer."
+        if [ -d /mnt ]; then
+            {   echo "anvil -- this package was NOT installed"
+                echo
+                echo "$_why"
+                echo "Nothing on the printer was changed."
+            } > /mnt/anvil-NOT-INSTALLED.txt 2>/dev/null
+            sync
+        fi
+        exit 1
+    fi
+    unset _best _d _v _why
+fi
+
+# Three tries, as FlashForge's own run.sh. Success is the tool's own closing
+# line and nothing less: a tool that could not start leaves an empty log. The
+# other three boards are not touched.
+flash_mainboard() {
+    _log=/usr/data/logs/anvil-mainboard-flash.log
+    mkdir -p /usr/data/logs
+    chmod a+x "$BOARD_DIR/ISPCommand"
+    [ -f "$BOARD_DIR/mcu.img" ] && cat "$BOARD_DIR/mcu.img" > /dev/fb0 2>/dev/null
+    for _try in 1 2 3; do
+        echo "mainboard: flashing, try $_try of 3"
+        "$BOARD_DIR/ISPCommand" "$BOARD_HEX" > "$_log" 2>&1
+        sync
+        if grep -q "STM32isp finished successfully" "$_log"; then
+            echo "mainboard: flashed"
+            return 0
+        fi
+        tail -n 5 "$_log"
+    done
+    return 1
+}
+
 # The panel, for as long as this takes. Guarded because a package need not
 # carry the images; unguarded, a missing one would be the first thing in the
 # log rather than the install.
@@ -263,6 +321,7 @@ install_component library
 sync
 
 # ---------------------------------------------------------- the mod payload --
+PAYLOAD_OK=0
 # Shipped as anvil.tar.xz in the same package as this script, so it is already
 # sitting on the data partition next to us (/usr/data/update). Never unpacked
 # into /usr/prog: the firmware partition has no room for ~100MB of web UI.
@@ -362,8 +421,10 @@ if [ -n "$MODTAR" ]; then
         # uncompressed.
         if xz -dc "$MODTAR" 2>/dev/null | tar -xf - -C $MODDIR; then
             echo "extracted (xz)"
+            PAYLOAD_OK=1
         elif tar -xf "$MODTAR" -C $MODDIR; then
             echo "extracted (plain tar)"
+            PAYLOAD_OK=1
         else
             echo "!! could not extract $MODTAR"
         fi
@@ -608,6 +669,40 @@ sync
 
 echo "mod installed `date 2>/dev/null`" > $MODDIR/VERSION
 echo "=== mod install done ==="
+sync
+
+# The mainboard last, once the Klipper that goes with it is in place.
+#
+# A failure still exits 0: that keeps app_startup.sh in its "power-cycle me"
+# wait with the message on the panel. Switching on again with the stick still
+# in runs all of this once more, and the board's bootloader is in ROM, so a
+# half-written board can always be written again.
+if [ -n "$BOARD_DIR" ]; then
+    if [ "$PAYLOAD_OK" != 1 ]; then
+        echo "mainboard: !! the payload was not installed -- board left alone"
+    elif flash_mainboard; then
+        rm -f "$BOARD_NOTE"
+    else
+        echo "mainboard: !! NOT flashed after 3 tries"
+        {   echo "anvil -- the mainboard firmware was NOT written"
+            echo
+            echo "Everything else was installed. The printer will not work until"
+            echo "the mainboard is written too."
+            echo
+            echo "WHAT TO DO"
+            echo "  1. Leave this stick in, switch the printer off and on again."
+            echo "     The whole install runs once more. This is safe to repeat."
+            echo "  2. If it keeps failing, install FlashForge's own firmware from"
+            echo "     a USB stick. That writes their mainboard firmware back."
+            echo
+            tail -n 20 /usr/data/logs/anvil-mainboard-flash.log
+        } > "$BOARD_NOTE" 2>/dev/null
+        sync
+        [ -f "$BOARD_DIR/mcu_fail.img" ] &&
+            cat "$BOARD_DIR/mcu_fail.img" > /dev/fb0 2>/dev/null
+        exit 0
+    fi
+fi
 sync
 
 # The panel says so, and `play` is FlashForge's own chime. Both guarded: a
