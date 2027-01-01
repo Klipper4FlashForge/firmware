@@ -638,7 +638,11 @@ class Creator5Sim:
                        bed=self.toolhead.get_position()[2])
             save(record)
         recovery.file.save = log
+        vsd = self.printer.lookup_object('virtual_sdcard')
+        (Path(vsd.sdcard_dirname) / 'job.gcode').write_text('G1 X1 E1\n')
+        vsd._load_file(gcmd, 'job.gcode')
         record = recovery._describe('G1 X1 E1', {})
+        vsd._reset_file()
         record['file'] = [0, 0]
         recovery.saved, recovery.tracking = record, True
         self.printer.lookup_object('print_stats').note_start()
