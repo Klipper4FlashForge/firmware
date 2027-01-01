@@ -24,8 +24,9 @@
 # record claiming more room than there is (the return from a tool change, a
 # file move below the recorded height, a move after the head changed), it is
 # marked `unsure`, and the move waits until that is on disk. The next sample
-# makes it sure again. A tool change lifts the bed away for a long time, so the
-# lifted height is recorded once the lift is done.
+# makes it sure again. The lifted height of a tool change is recorded once the
+# lift is done, but the dock moves that follow change the head's frame and mark
+# it unsure again, so a cut during a change asks for the touch.
 #
 # The height is not used when the record is `unsure` (also after a pause, or an
 # interrupted recovery), or when the owner does not want it used (ADJUST=1):

@@ -24,7 +24,10 @@ move the bed by hand while the printer is off.
 Choose **Adjust height** instead (`RECOVER_PRINT ADJUST=1`) if the bed has
 moved. The printer also does this by itself when it is not certain of the
 height: the power went while the print was paused, during an earlier recovery,
-or just after a tool change or a drop to a lower height.
+or during or just after a tool change or a drop to a lower height.
+
+If the printer cannot write its record (a failing or read-only data
+partition), it stops the print rather than move with a wrong record.
 
 A power cut during a Z-hop can leave the print a fraction of a millimetre
 above the part. Use **Adjust height** if the first moves print in the air.
