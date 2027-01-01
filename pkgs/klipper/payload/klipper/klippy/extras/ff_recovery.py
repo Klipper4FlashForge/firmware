@@ -11,19 +11,27 @@
 # that point was printed. The record goes when the job ends or another starts.
 #
 # RECOVERING. The nozzle may be frozen into the part, X and Y are unknown, and
-# Z cannot be homed: that needs a clear bed. The record's Z is not trusted
-# either. It is seconds old, so a Z-hop or the lift of a tool change may lie
-# between it and the cut, and the bed may have sunk without power. So:
+# Z cannot be homed: that needs a clear bed. So the bed is taken to be where
+# the record says it was:
 #
 #   RECOVER_PRINT           heat, lift, home X/Y, mount the head, put back its
-#                           frame and the bed mesh, stop above the last point
+#                           frame and the bed mesh, load the file as a paused
+#                           print, purge, RESUME
+#
+# A tool change lifts the bed away for a long time, so the lifted height is
+# recorded once the lift is done, and taken out again, durably, before the bed
+# comes back. Of the two errors, a bed believed closer than it is prints in the
+# air; one believed further away drives the nozzle into the part.
+#
+# The height is not used when it cannot be known (the record is `unsure`: the
+# print was paused, or a recovery was itself interrupted), or when the owner
+# does not want it used (ADJUST=1):
+#
+#   RECOVER_PRINT           stops above the last point instead
 #   RECOVER_PRINT_MOVE Z=   the owner lowers the nozzle until it touches
 #   RECOVER_PRINT_RESUME    the touch is the height that point was printed at;
-#                           load the file as a paused print, purge, RESUME
+#                           carry on from there
 #   RECOVER_PRINT_DISCARD   forget the print
-#
-# The file is loaded only after the touch, so a plain RESUME can never run on
-# an unconfirmed height.
 
 import json
 import logging
@@ -47,6 +55,7 @@ class RecordFile:
         self.condition = threading.Condition()
         self.pending = []
         self.closing = False
+        self.busy = False
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -66,6 +75,11 @@ class RecordFile:
 
     def clear(self):
         self._queue(None)
+
+    def done(self):
+        """Whether all that was queued is on disk."""
+        with self.condition:
+            return not (self.pending or self.busy)
 
     def _queue(self, record):
         with self.condition:
@@ -87,10 +101,18 @@ class RecordFile:
                 if not self.pending:
                     return
                 record = self.pending.pop()
+                self.busy = True
             try:
                 self._write(record)
             except Exception:
                 logging.exception("ff_recovery: cannot write %s", self.path)
+                # No record is better than an old one with a wrong height.
+                try:
+                    os.unlink(self.path)
+                except OSError:
+                    pass
+            with self.condition:
+                self.busy = False
 
     def _write(self, record):
         directory = os.path.dirname(self.path)
@@ -155,6 +177,7 @@ class FFRecovery:
         self.tracking = False       # a job is printing and is being recorded
         self.resuming = False       # the job about to print is the recovered one
         self.record = None          # what RECOVER_PRINT would carry on
+        self.saved = None           # the record last given to the file
         self.touching = False       # RECOVER_PRINT ran, height not confirmed
         self.stopped = False        # Klipper is shut down: the record stands
 
@@ -191,6 +214,10 @@ class FFRecovery:
         self.mcu = self.printer.lookup_object('mcu')
         if not self.enabled:
             return
+        self.afc = self._object('AFC')
+        if self.afc is not None:
+            self.afc.move_z_pos = self._watch_lift(self.afc.move_z_pos)
+            self.afc.restore_pos = self._watch_return(self.afc.restore_pos)
         for name in MOVE_COMMANDS:
             handler = self.gcode.register_command(name, None)
             if handler is not None:
@@ -198,10 +225,58 @@ class FFRecovery:
 
     def _watch(self, handler):
         def move(gcmd):
+            # A file or macro move after a change AFC did not return from.
+            if (self.tracking and (self.saved or {}).get('z') is not None
+                    and not getattr(self.afc, 'in_toolchange', False)):
+                self._bed_returns()
             handler(gcmd)
             if self.tracking and not self.stopped:
                 self._moved(gcmd)
         return move
+
+    def _watch_lift(self, move_z_pos):
+        """AFC lifts the bed away to change tools, and waits for it."""
+        def lift(z_amount, string="", wait_moves=False):
+            result = move_z_pos(z_amount, string, wait_moves)
+            if wait_moves and self.tracking and self.afc.in_toolchange:
+                # Every sampled move has run: the newest is the last one.
+                self._collect(self.reactor.monotonic())
+                self._amend(z=self.toolhead.get_position()[2])
+            return result
+        return lift
+
+    def _watch_return(self, restore_pos):
+        """AFC goes back to the print, lowering the bed."""
+        def back(*args, **kwargs):
+            if self.tracking:
+                self._bed_returns()
+            return restore_pos(*args, **kwargs)
+        return back
+
+    def _bed_returns(self):
+        """Take the lifted height out of the record, and wait until that is
+        on disk: only then may the bed come back."""
+        if (self.saved or {}).get('z') is None:
+            return
+        self._amend(z=None)
+        deadline = self.reactor.monotonic() + 10.
+        while not self.file.done() and self.reactor.monotonic() < deadline:
+            self.reactor.pause(self.reactor.monotonic() + .01)
+
+    def _amend(self, **changes):
+        """Write the newest record again with these changes."""
+        record = self.executed or self.saved
+        if record is None:
+            return
+        self.executed, self.urgent = None, False
+        if 'file' not in record:
+            try:
+                stat = os.stat(record['path'])
+            except OSError:
+                return
+            record['file'] = [stat.st_size, stat.st_mtime]
+        self.saved = dict(record, **changes)
+        self.file.save(self.saved)
 
     def _ready(self):
         self.record = self.file.load()
@@ -324,6 +399,9 @@ class FFRecovery:
                     and (self.urgent or
                          eventtime >= self.written_at + self.interval)):
                 self._write(eventtime)
+            # A pause lifts, and the owner may move the bed during it.
+            if state == 'paused' and not (self.saved or {}).get('unsure', True):
+                self._amend(unsure=True, z=None)
         return self.reactor.monotonic() + SAMPLE_TIME
 
     def _collect(self, eventtime):
@@ -341,11 +419,13 @@ class FFRecovery:
         except OSError:
             return
         record['file'] = [stat.st_size, stat.st_mtime]
+        self.saved = record
         self.file.save(record)
 
     def _forget(self):
         self.wanted = self.touching = False
         self.sampled, self.executed, self.record = [], None, None
+        self.saved = None
         self.written_at = self.layer_z = self.top = 0.
         self.urgent = False
         self.file.clear()
@@ -382,13 +462,17 @@ class FFRecovery:
             "%s was interrupted%s. RECOVER_PRINT carries on with it,"
             " RECOVER_PRINT_DISCARD forgets it."
             % (self.record['filename'], where))
-        self._prompt(
-            'Interrupted print',
-            ['%s stopped%s.' % (self.record['filename'], where),
-             'If the part is still on the bed, the print can carry on. The'
-             ' printer heats up, lifts the nozzle and homes X and Y.'],
-            ['Carry on|RECOVER_PRINT|primary',
-             'Forget it|RECOVER_PRINT_DISCARD|error'])
+        text = ['%s stopped%s.' % (self.record['filename'], where),
+                'If the part is still on the bed, the print can carry on. The'
+                ' printer heats up, lifts the nozzle and homes X and Y.']
+        buttons = ['Carry on|RECOVER_PRINT|primary']
+        if self.record.get('unsure'):
+            text.append('The height is not certain, so it will ask you to'
+                        ' lower the nozzle to the part.')
+        else:
+            buttons.append('Adjust height|RECOVER_PRINT ADJUST=1')
+        self._prompt('Interrupted print', text,
+                     buttons + ['Forget it|RECOVER_PRINT_DISCARD|error'])
 
     def _check(self, gcmd):
         """Everything that can be refused before the printer moves."""
@@ -438,6 +522,10 @@ class FFRecovery:
 
     def cmd_RECOVER_PRINT(self, gcmd):
         record, mounted = self._check(gcmd)
+        adjust = bool(gcmd.get_int('ADJUST', 0) or record.get('unsure'))
+        height = record.get('z')
+        if height is None:
+            height = record['machine'][2]
         self._close_prompt()
         self.touching = False
         changer = self._object('ff_toolchange')
@@ -458,8 +546,10 @@ class FFRecovery:
             self._heat(nozzle, targets[nozzle] or targets[record['extruder']])
 
         # Only so that Z can move up, and homing X/Y does not lift again.
-        self._run('SET_KINEMATIC_POSITION Z=%.6f SET_HOMED=Z'
-                  % record['machine'][2])
+        self._run('SET_KINEMATIC_POSITION Z=%.6f SET_HOMED=Z' % height)
+        # Should the power go again, the bed is no longer where it says.
+        self.record = dict(record, unsure=True, z=None)
+        self.file.save(self.record)
         self._raise(self._clearance(record))
         if nozzle is not None and nozzle in targets:
             self._heat(nozzle, min(self.touch_temp, targets[nozzle]), False)
@@ -473,6 +563,11 @@ class FFRecovery:
 
         self.move.saved_states['PAUSE_STATE'] = self._gcode_state(record)
         self._approach(record)
+        if not adjust:
+            self.toolhead.wait_moves()
+            self.move.reset_last_position()
+            self._carry_on(gcmd, record)
+            return
         z = record['machine'][2] + self.hover
         if self.toolhead.get_position()[2] > z:
             self.toolhead.manual_move([None, None, z], 5.)
@@ -546,6 +641,9 @@ class FFRecovery:
                   % record['machine'][2])
         self.touching = False
         self._raise(self._clearance(record))
+        self._carry_on(gcmd, record)
+
+    def _carry_on(self, gcmd, record):
         self._load_paused(gcmd, record)
         target = record['heaters'].get(record['extruder'], 0.)
         if self._object('gcode_macro ' + self.purge_macro):

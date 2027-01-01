@@ -111,3 +111,69 @@ def test_what_cannot_be_recovered_is_refused(recovery, spoil, why):
 def test_nothing_goes_on_before_recover_print(recovery, command):
     with pytest.raises(Refused, match="Run RECOVER_PRINT first"):
         getattr(recovery, "cmd_" + command)(recovery.gcmd)
+
+
+class Heights:
+    """FFRecovery between AFC and the record file, with both logged."""
+
+    def __init__(self, module, tmp_path):
+        self.log = []
+        self.z = 10.
+        r = self.r = module.FFRecovery.__new__(module.FFRecovery)
+        r.tracking, r.sampled, r.executed, r.urgent = True, [], None, False
+        r.saved = {"machine": [1, 2, 10.], "file": [1, 1]}
+        r.afc = SimpleNamespace(in_toolchange=True)
+        r.toolhead = SimpleNamespace(
+            get_position=lambda: [0, 0, self.z, 0])
+        r.mcu = SimpleNamespace(estimated_print_time=lambda t: t)
+        r.reactor = SimpleNamespace(monotonic=lambda: 0., pause=None)
+        r.file = SimpleNamespace(
+            save=lambda rec: self.log.append(("saved", rec.get("z"),
+                                              rec.get("unsure"))),
+            done=lambda: True)
+
+    def move(self, z_amount, string="", wait_moves=False):
+        self.z = z_amount
+        self.log.append(("bed", z_amount))
+
+
+def test_the_lift_is_recorded_after_it_and_dropped_before_the_return(
+        module, tmp_path):
+    h = Heights(module, tmp_path)
+    lift = h.r._watch_lift(h.move)
+    back = h.r._watch_return(lambda: h.move(10.))
+
+    lift(12., "Tool_Unload quick pull", wait_moves=True)
+    back()
+
+    assert h.log == [("bed", 12.), ("saved", 12., None),
+                     ("saved", None, None), ("bed", 10.)]
+
+
+def test_a_move_that_is_not_waited_for_records_no_height(module, tmp_path):
+    h = Heights(module, tmp_path)
+
+    h.r._watch_lift(h.move)(12.)
+
+    assert h.log == [("bed", 12.)]
+
+
+def test_a_file_move_drops_a_height_left_by_a_failed_change(module, tmp_path):
+    h = Heights(module, tmp_path)
+    h.r.saved["z"] = 12.
+    h.r.afc.in_toolchange = False
+    h.r.stopped = False
+    h.r._moved = lambda gcmd: None
+
+    h.r._watch(lambda gcmd: h.log.append(("move",)))(None)
+
+    assert h.log == [("saved", None, None), ("move",)]
+
+
+def test_a_write_that_fails_leaves_no_record(module, tmp_path):
+    writer = module.RecordFile(str(tmp_path))
+    writer.save({"schema": module.SCHEMA})
+    writer.save({"schema": module.SCHEMA, "bad": object()})
+    writer.close()
+
+    assert module.RecordFile(str(tmp_path)).load() is None

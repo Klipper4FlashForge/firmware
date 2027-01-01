@@ -12,8 +12,8 @@ both printer models or through every real-world workflow.
 
 - Power-loss recovery. After a power cut or a Klipper shutdown in the middle of
   a print, the printer offers to carry on (`RECOVER_PRINT`). It heats, lifts,
-  homes X and Y, picks up the right head and stops above the last printed
-  point; you lower the nozzle until it touches the part, and the print goes on.
+  homes X and Y, picks up the right head and goes on printing at the height it
+  saved. **Adjust height** lets you lower the nozzle to the part instead.
   See [After a power cut](docs/power-loss.md).
 
 ### Changed

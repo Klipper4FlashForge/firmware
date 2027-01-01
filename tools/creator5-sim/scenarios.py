@@ -320,7 +320,13 @@ SIM_REPORT
 # offset and a babystep to come out right. `then` still ran after the record.
 # The dock guard covers RECOVER_PRINT. PURGE, after it, travels at X250 in the
 # tool's frame, which for T2 is 0.2 mm past the guard's line in any print.
-def cut(then='', above=0, end='RECOVER_PRINT_RESUME\nM400\nSIM_CHECK TOOL=2 X=192 Y=97 Z=30'):
+BACK = 'M400\nSIM_CHECK TOOL=2 X=192 Y=97 Z=30'
+# The owner's touch, after RECOVER_PRINT ADJUST=1 stopped above the point.
+TOUCH = 'RECOVER_PRINT_MOVE Z=-5\nRECOVER_PRINT_RESUME\n' + BACK
+
+
+def cut(then='', above=0, end=TOUCH,
+        recover='SIM_GUARD ENABLE=1\nRECOVER_PRINT ADJUST=1\nSIM_GUARD ENABLE=0'):
     then = f' THEN="{then}"' if then else ''
     return f"""PREP
 SET_KINEMATIC_POSITION X=150 Y=150 Z=10
@@ -333,10 +339,7 @@ G1 X192 Y97 Z30 F12000
 M400
 SIM_BEGIN STATE=standby
 SIM_CUT ABOVE={above}{then}
-SIM_GUARD ENABLE=1
-RECOVER_PRINT
-SIM_GUARD ENABLE=0
-RECOVER_PRINT_MOVE Z=-5
+{recover}
 {end}
 SIM_REPORT
 """
@@ -351,7 +354,10 @@ for name, label, gcode in [
         ('recover-tall', 'Recover beside a finished object 25 mm taller',
          cut('TOOLCHANGE_PARK', above=25)),
         ('recover-discard', 'Give a recovery up over the part',
-         cut(end='RECOVER_PRINT_DISCARD\nM400\nSIM_CHECK TOOL=-1'))]:
+         cut(end='RECOVER_PRINT_MOVE Z=-5\nRECOVER_PRINT_DISCARD\nM400\n'
+                 'SIM_CHECK TOOL=-1')),
+        ('recover-auto', 'Recover on the saved height, with nothing to touch',
+         cut('TOOLCHANGE_PARK', end=BACK, recover='RECOVER_PRINT'))]:
     PAUSE_SCENES[name] = (label, gcode)
 for name, (label, gcode) in PAUSE_SCENES.items():
     SCENARIOS[name] = {'label': label, 'gcode': gcode, 'settings': {},

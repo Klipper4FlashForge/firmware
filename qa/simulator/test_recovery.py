@@ -41,7 +41,8 @@ def test_a_killed_print_carries_on_from_its_record(verdicts, case):
 
 @pytest.mark.parametrize('scene, grabs, above', [
     ('recover', [], 0), ('recover-other-head', [2], 0),
-    ('recover-no-head', [2], 0), ('recover-tall', [2], 25)])
+    ('recover-no-head', [2], 0), ('recover-tall', [2], 25),
+    ('recover-auto', [2], 0)])
 def test_the_toolchanger_returns_to_the_point_it_stopped_at(scene, grabs,
                                                             above):
     trace = run(scene, scenario=scene)

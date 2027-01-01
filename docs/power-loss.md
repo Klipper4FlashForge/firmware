@@ -8,21 +8,28 @@ Leave the part on the bed. If it has come loose, start the print again instead.
 
 ## Carry on
 
-1. Switch the printer on. About ten seconds after Klipper is ready, a message
-   offers to carry on. Choose **Carry on**, or run `RECOVER_PRINT` in the
-   console.
-2. The bed heats, then the nozzle, which may be stuck to the part. The nozzle
-   lifts 10 mm above the tallest printed part, X and Y home, and the right head is picked up. It stops about
-   5 mm above the last printed point.
-3. Wipe any filament off the nozzle. It is at 150 °C.
-4. Lower the nozzle with the buttons, 1 mm and then 0.1 mm at a time, until it
-   **just touches the part**. The console command is
-   `RECOVER_PRINT_MOVE Z=-0.1`.
-5. Choose **It touches: carry on**, or run `RECOVER_PRINT_RESUME`. The head
-   purges at the chute and the print goes on.
+Switch the printer on. About ten seconds after Klipper is ready, a message
+offers to carry on. Choose **Carry on**, or run `RECOVER_PRINT` in the
+console.
 
-The printer needs you for step 4 because it cannot find the height by itself:
-homing Z needs an empty bed, and the bed may have moved while the power was off.
+The bed heats, then the nozzle, which may be stuck to the part. The nozzle
+lifts 10 mm above the tallest printed part, X and Y home, the right head is
+picked up and purges at the chute, and the print goes on.
+
+Homing Z needs an empty bed, so the printer uses the height it saved. Do not
+move the bed by hand while the printer is off.
+
+## Adjust the height
+
+Choose **Adjust height** instead (`RECOVER_PRINT ADJUST=1`) if the bed has
+moved. The printer also does this by itself if the power went while the print
+was paused, or during an earlier recovery.
+
+1. The nozzle stops about 5 mm above the last printed point. Wipe any filament
+   off it. It is at 150 °C.
+2. Lower it with the buttons, 1 mm and then 0.1 mm at a time, until it **just
+   touches the part**. The console command is `RECOVER_PRINT_MOVE Z=-0.1`.
+3. Choose **It touches: carry on**, or run `RECOVER_PRINT_RESUME`.
 
 A few seconds of the print are printed twice, which can leave a mark on that
 layer.
