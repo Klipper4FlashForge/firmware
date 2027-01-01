@@ -6,15 +6,14 @@ both printer models or through every real-world workflow.
 
 ## Unreleased
 
-Everything here is tested in simulators only, not yet on a printer, except
-the `G28` fix, which its author ran on a Creator 5 Pro.
+## v20270101 — 2027-01-01
 
 ### Added
 
 - Power-loss recovery. After a power cut or a Klipper shutdown in the middle of
   a print, the printer offers to carry on (`RECOVER_PRINT`). It heats, lifts,
-  homes X and Y, picks up the right head and stops above the last printed
-  point; you lower the nozzle until it touches the part, and the print goes on.
+  homes X and Y, picks up the right head and goes on printing at the height it
+  saved. **Adjust height** lets you lower the nozzle to the part instead.
   See [After a power cut](docs/power-loss.md).
 
 ### Changed
@@ -23,11 +22,14 @@ the `G28` fix, which its author ran on a Creator 5 Pro.
   it, so what it oozes stays there. `SELECT_TOOL` takes `MIN_TEMP=` for this.
 - Tool changes lift 2 mm (`[AFC] z_hop`) and pull back 0.4 mm of filament in
   the dock (`[ff_toolchange] dock_retract`), returned over the print. Both were
-  off. Set either to 0 in `printer.cfg` to turn it off.
-- HelixScreen is updated to v1.2.0-beta.2-creator5 (upstream `main` as of
+  off. Set either to 0 in `printer.cfg` to turn it off. `dock_unretract` is now
+  capped at `dock_retract`, so lowering only the retract no longer stops
+  Klipper with a config error.
+- HelixScreen is updated to v1.2.0-beta.2-creator5.1 (upstream `main` as of
   2026-12-22, past 1.2.0-beta.2). The Filament panel is now upstream's, with
-  its tool chooser; the panel organised by tool is gone. The tool-offset step
-  in the setup wizard stays. A beta; not yet run on a printer.
+  its tool chooser. The screen organised by tool is rebuilt as a **Tools**
+  Home tile, added from the widget list under Plugins; it has not yet been run
+  on a printer. The tool-offset step in the setup wizard stays. A beta.
 
 ### Fixed
 

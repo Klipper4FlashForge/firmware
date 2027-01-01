@@ -71,7 +71,7 @@ class Creator5Sim:
         self.phase = 'setup'
         self.begin = None
         self.gcode = self.printer.lookup_object('gcode')
-        for name in ['LOCK', 'LOAD', 'UNLOAD', 'BEGIN', 'CHECK', 'REPORT', 'RAW_MOVE', 'GUARD', 'CUT', 'JOB_Z']:
+        for name in ['LOCK', 'LOAD', 'UNLOAD', 'BEGIN', 'CHECK', 'REPORT', 'RAW_MOVE', 'GUARD', 'CUT', 'JOB_Z', 'TRACK']:
             self.gcode.register_command('SIM_' + name, getattr(self, 'cmd_' + name))
         self.gcode.register_output_handler(self.output_message)
         process = self.gcode._process_commands
@@ -624,6 +624,28 @@ class Creator5Sim:
         """A print offset, without the station calibration it comes from."""
         self.tc.job_z = gcmd.get_float('Z')
         self.tc._reset_gcode_position()
+
+    def cmd_TRACK(self, gcmd):
+        """[ff_recovery] records as in a print, and every write of its record
+        is logged with the height the bed is at."""
+        recovery = self.printer.lookup_object('ff_recovery')
+        self.toolhead.wait_moves()
+        save = recovery.file.save
+
+        def log(record):
+            self.event('record', z=record.get('z'),
+                       unsure=bool(record.get('unsure')),
+                       bed=self.toolhead.get_position()[2])
+            save(record)
+        recovery.file.save = log
+        vsd = self.printer.lookup_object('virtual_sdcard')
+        (Path(vsd.sdcard_dirname) / 'job.gcode').write_text('G1 X1 E1\n')
+        vsd._load_file(gcmd, 'job.gcode')
+        record = recovery._describe('G1 X1 E1', {})
+        vsd._reset_file()
+        record['file'] = [0, 0]
+        recovery.saved, recovery.tracking = record, True
+        self.printer.lookup_object('print_stats').note_start()
 
     def cmd_CUT(self, gcmd):
         """The power goes here in a print, with the head SIM_CUT finds mounted;

@@ -518,6 +518,17 @@ def test_deceleration_in_rubber_is_gentle_for_all_heads():
     assert braked == {f'{phase} T{tool}' for phase in ('grab', 'release') for tool in range(4)}
 
 
+@pytest.mark.parametrize('retract', [0, .2])
+def test_lowering_only_the_dock_retract_lowers_the_prime_too(tmp_path, retract):
+    overrides = tmp_path / 'retract.cfg'
+    overrides.write_text(f'[ff_toolchange]\ndock_retract: {retract}\n')
+    trace = run('less-retract', '--overrides', str(overrides), scenario='t0-t3-trajectory')
+    filament = [c['end'][3] - c['start'][3] for c in trace['motion_commands']
+                if c['start'][:3] == c['end'][:3] and c['start'][3] != c['end'][3]]
+    # The pull in the dock and the prime over the print, and nothing else.
+    assert set(round(e, 6) for e in filament) == ({-retract, retract} if retract else set())
+
+
 def test_async_motor_completion_is_reported_without_extending_return_time():
     trace = run('motor-timing', scenario='all-pairs-trajectory')
     assert any(op['motor_tail_seconds'] > 0 for op in trace['operations'])

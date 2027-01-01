@@ -237,7 +237,7 @@ def play(case, tree, elf):
         expect('the record is stale: %.1f lines' % lost, lost < 60)
         expect('the file was not read ahead, so nothing was shown', ahead > 0)
 
-        p.gcode('RECOVER_PRINT')
+        p.gcode('RECOVER_PRINT ADJUST=1')
         try:
             p.gcode('RESUME')
         except restart.Failed:

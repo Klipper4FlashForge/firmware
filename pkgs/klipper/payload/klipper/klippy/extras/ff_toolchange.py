@@ -368,9 +368,10 @@ class FFToolchange:
         self.dock_retract = config.getfloat('dock_retract', 0., minval=0.)
         self.dock_retract_feed = config.getint(
             'dock_retract_feed', 1800, minval=1)
-        self.dock_unretract = config.getfloat(
-            'dock_unretract', self.dock_retract, minval=0.,
-            maxval=self.dock_retract)
+        # Capped, not refused: the shipped config sets both, and a
+        # printer.cfg that lowers only dock_retract has to start.
+        self.dock_unretract = min(self.dock_retract, config.getfloat(
+            'dock_unretract', self.dock_retract, minval=0.))
         self.dock_unretract_feed = config.getint(
             'dock_unretract_feed', self.dock_retract_feed, minval=1)
         # Filament retracted in the dock and still owed back.
