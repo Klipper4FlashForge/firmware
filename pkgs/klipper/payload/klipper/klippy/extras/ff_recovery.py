@@ -18,14 +18,17 @@
 #                           frame and the bed mesh, load the file as a paused
 #                           print, purge, RESUME
 #
-# A tool change lifts the bed away for a long time, so the lifted height is
-# recorded once the lift is done, and taken out again, durably, before the bed
-# comes back. Of the two errors, a bed believed closer than it is prints in the
-# air; one believed further away drives the nozzle into the part.
+# The saved height is used only while it is certainly right. Of the two errors,
+# a bed believed closer than it is prints in the air; one believed further away
+# drives the nozzle into the part. So before anything that could leave the
+# record claiming more room than there is (the return from a tool change, a
+# file move below the recorded height, a move after the head changed), it is
+# marked `unsure`, and the move waits until that is on disk. The next sample
+# makes it sure again. A tool change lifts the bed away for a long time, so the
+# lifted height is recorded once the lift is done.
 #
-# The height is not used when it cannot be known (the record is `unsure`: the
-# print was paused, or a recovery was itself interrupted), or when the owner
-# does not want it used (ADJUST=1):
+# The height is not used when the record is `unsure` (also after a pause, or an
+# interrupted recovery), or when the owner does not want it used (ADJUST=1):
 #
 #   RECOVER_PRINT           stops above the last point instead
 #   RECOVER_PRINT_MOVE Z=   the owner lowers the nozzle until it touches
@@ -56,6 +59,7 @@ class RecordFile:
         self.pending = []
         self.closing = False
         self.busy = False
+        self.stale = False          # a write failed and the old record stayed
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -104,13 +108,14 @@ class RecordFile:
                 self.busy = True
             try:
                 self._write(record)
+                self.stale = False
             except Exception:
                 logging.exception("ff_recovery: cannot write %s", self.path)
                 # No record is better than an old one with a wrong height.
                 try:
                     os.unlink(self.path)
                 except OSError:
-                    pass
+                    self.stale = os.path.exists(self.path)
             with self.condition:
                 self.busy = False
 
@@ -225,43 +230,76 @@ class FFRecovery:
 
     def _watch(self, handler):
         def move(gcmd):
-            # A file or macro move after a change AFC did not return from.
-            if (self.tracking and (self.saved or {}).get('z') is not None
-                    and not getattr(self.afc, 'in_toolchange', False)):
-                self._bed_returns()
+            if self.tracking and self._misleads(gcmd):
+                self._invalidate()
             handler(gcmd)
             if self.tracking and not self.stopped:
                 self._moved(gcmd)
         return move
 
+    def _misleads(self, gcmd):
+        """Whether this move could leave a record with a wrong height."""
+        records = [r for r in [self.saved, self.executed]
+                   + [sample[1] for sample in self.sampled]
+                   if r is not None and not r.get('unsure')]
+        if not records:
+            return False
+        changer = self._object('ff_toolchange')
+        if changer is not None and any(
+                r.get('tool') != changer.gcode_transform.tool
+                for r in records):
+            return True
+        if 'Z' not in gcmd.get_command_parameters():
+            return False
+        # A lifted height: any Z move ends it.
+        if any(r.get('z') is not None for r in records):
+            return True
+        base = self.move.base_position[2] if self.move.absolute_coord \
+            else self.move.last_position[2]
+        target = base + gcmd.get_float('Z')
+        return any(target < r['gcode']['last_position'][2] - LAYER_CHANGE
+                   for r in records)
+
     def _watch_lift(self, move_z_pos):
         """AFC lifts the bed away to change tools, and waits for it."""
         def lift(z_amount, string="", wait_moves=False):
             result = move_z_pos(z_amount, string, wait_moves)
-            if wait_moves and self.tracking and self.afc.in_toolchange:
+            if (wait_moves and self.tracking and self.afc.in_toolchange
+                    and self._status('print_stats').get('state') != 'paused'):
                 # Every sampled move has run: the newest is the last one.
                 self._collect(self.reactor.monotonic())
-                self._amend(z=self.toolhead.get_position()[2])
+                # Not an unsure record with nothing newer: the part may have
+                # grown past the point it holds.
+                if self.executed is not None or (
+                        self.saved and not self.saved.get('unsure')):
+                    self._amend(z=self.toolhead.get_position()[2],
+                                unsure=False)
             return result
         return lift
 
     def _watch_return(self, restore_pos):
-        """AFC goes back to the print, lowering the bed."""
+        """AFC goes back to the print: the bed comes down, in the new head's
+        frame."""
         def back(*args, **kwargs):
             if self.tracking:
-                self._bed_returns()
+                self._invalidate()
             return restore_pos(*args, **kwargs)
         return back
 
-    def _bed_returns(self):
-        """Take the lifted height out of the record, and wait until that is
-        on disk: only then may the bed come back."""
-        if (self.saved or {}).get('z') is None:
-            return
-        self._amend(z=None)
+    def _invalidate(self):
+        """Mark the record's height unsure, and wait until that is on disk:
+        only then may the move run."""
+        self.sampled = []
+        newest = self.executed or self.saved
+        if newest is not None and (self.executed is not None
+                                   or not newest.get('unsure')):
+            self._amend(unsure=True, z=None)
         deadline = self.reactor.monotonic() + 10.
         while not self.file.done() and self.reactor.monotonic() < deadline:
             self.reactor.pause(self.reactor.monotonic() + .01)
+        if not self.file.done() or self.file.stale:
+            raise self.printer.command_error(
+                "ff_recovery: cannot update the power-loss record")
 
     def _amend(self, **changes):
         """Write the newest record again with these changes."""
@@ -352,6 +390,9 @@ class FFRecovery:
                 'speed_factor': self.move.speed_factor,
                 'extrude_factor': self.move.extrude_factor},
             'tool': changer.gcode_transform.tool if changer else None,
+            # With any babystep the head has had since Klipper started.
+            'offset_z': changer.offset_z[changer.gcode_transform.tool]
+            if changer and changer.gcode_transform.tool is not None else None,
             'job_z': changer.job_z if changer else 0.,
             'extruder': head['extruder'],
             'heaters': {name: heater.target_temp for name, heater
@@ -523,7 +564,7 @@ class FFRecovery:
     def cmd_RECOVER_PRINT(self, gcmd):
         record, mounted = self._check(gcmd)
         adjust = bool(gcmd.get_int('ADJUST', 0) or record.get('unsure'))
-        height = record.get('z')
+        height = None if record.get('unsure') else record.get('z')
         if height is None:
             height = record['machine'][2]
         self._close_prompt()
@@ -556,6 +597,8 @@ class FFRecovery:
         self._run('G28 X Y')
         if changer is not None:
             if record['tool'] is not None:
+                if record.get('offset_z') is not None:
+                    changer.offset_z[record['tool']] = record['offset_z']
                 self._run('SELECT_TOOL T=%d' % record['tool'])
             changer.job_z = record['job_z']
             changer._reset_gcode_position()

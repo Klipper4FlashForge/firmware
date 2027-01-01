@@ -73,3 +73,13 @@ def test_the_toolchanger_docks_the_head_when_the_owner_gives_up():
     trace = run('discard', scenario='recover-discard')
     assert trace['summary']['errors'] == []
     assert trace['summary']['mounted'] is None
+
+
+def test_the_height_is_recorded_lifted_and_unsure_before_the_return():
+    trace = run('record', scenario='recover-record')
+    assert trace['summary']['errors'] == []
+    lifted, back = [e for e in trace['events'] if e['kind'] == 'record']
+    assert lifted['unsure'] is False and lifted['z'] == lifted['bed']
+    assert lifted['z'] > 31                  # [AFC] z_hop above the print
+    assert back['unsure'] is True and back['z'] is None
+    assert back['bed'] >= lifted['z'] - 1e-6  # written before the bed came down

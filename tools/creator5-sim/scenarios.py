@@ -357,7 +357,22 @@ for name, label, gcode in [
          cut(end='RECOVER_PRINT_MOVE Z=-5\nRECOVER_PRINT_DISCARD\nM400\n'
                  'SIM_CHECK TOOL=-1')),
         ('recover-auto', 'Recover on the saved height, with nothing to touch',
-         cut('TOOLCHANGE_PARK', end=BACK, recover='RECOVER_PRINT'))]:
+         cut('TOOLCHANGE_PARK', end=BACK, recover='RECOVER_PRINT')),
+        ('recover-record', 'The height recorded through a tool change',
+         """PREP
+SET_KINEMATIC_POSITION X=150 Y=150 Z=10
+M104 T2 S220
+T0
+G90
+G1 X192 Y97 Z30 F12000
+M400
+SIM_BEGIN
+SIM_TRACK
+T2
+M400
+SIM_CHECK TOOL=2 X=192 Y=97 Z=30
+SIM_REPORT
+""")]:
     PAUSE_SCENES[name] = (label, gcode)
 for name, (label, gcode) in PAUSE_SCENES.items():
     SCENARIOS[name] = {'label': label, 'gcode': gcode, 'settings': {},

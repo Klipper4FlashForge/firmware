@@ -22,8 +22,12 @@ move the bed by hand while the printer is off.
 ## Adjust the height
 
 Choose **Adjust height** instead (`RECOVER_PRINT ADJUST=1`) if the bed has
-moved. The printer also does this by itself if the power went while the print
-was paused, or during an earlier recovery.
+moved. The printer also does this by itself when it is not certain of the
+height: the power went while the print was paused, during an earlier recovery,
+or just after a tool change or a drop to a lower height.
+
+A power cut during a Z-hop can leave the print a fraction of a millimetre
+above the part. Use **Adjust height** if the first moves print in the air.
 
 1. The nozzle stops about 5 mm above the last printed point. Wipe any filament
    off it. It is at 150 °C.
